@@ -18,8 +18,8 @@ in [stablyai/orca#71248](https://github.com/stablyai/orca/pull/71248) uses a dif
 2. Enable plugins in **Settings → Plugins**. Install `scccy/orca-memory-hindsight` from Git,
    or use **Development folders** and select a clean checkout containing `orca-plugin.json`.
    Review the trusted worker and its storage, settings and secrets grants. Use one installation
-   source at a time. Git installs use `scccy.orca-memory-hindsight`, while a development folder
-   uses `local.orca-memory-hindsight` with its own stored settings, keys and pending turns.
+   source at a time. Git installs use `scccy.memory-hindsight`, while a development folder
+   uses `local.memory-hindsight` with its own stored settings, keys and pending turns.
 3. In **Settings → Memory**, enable Hindsight, save the endpoint and any required admin token,
    and run diagnostics. Use HTTPS for services outside a trusted local environment.
 4. In the bot's **External memory** settings, select Hindsight and choose its bank. Start
@@ -47,7 +47,7 @@ aligned with the fork's memory SPI when updating either side.
 | Item | Value |
 | --- | --- |
 | Manifest | Version 2, `pluginApi: 1`, `execution: trusted-worker` |
-| Plugin ID | `orca-memory-hindsight` |
+| Plugin ID | `memory-hindsight` |
 | Engine declaration | `>=1.4.307` with the fork's memory SPI |
 | Provider ID | `hindsight` |
 

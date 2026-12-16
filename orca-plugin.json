@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "orca-memory-hindsight",
+  "id": "memory-hindsight",
   "name": "Hindsight",
   "version": "0.1.0",
   "description": "Benchmark external memory provider for Orca using Hindsight Memory Banks, native Linked Knowledge Banks, and managed pages.",

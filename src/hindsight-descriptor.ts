@@ -15,7 +15,7 @@ export const HINDSIGHT_CAPABILITIES: MemoryProviderCapabilities = {
 
 export const HINDSIGHT_PROVIDER_DESCRIPTOR: MemoryProviderDescriptor = {
   id: 'hindsight',
-  pluginId: 'orca-memory-hindsight',
+  pluginId: 'memory-hindsight',
   name: 'Hindsight',
   version: '0.1.0',
   summary:
