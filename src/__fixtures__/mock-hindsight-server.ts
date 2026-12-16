@@ -1,0 +1,306 @@
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import {
+  handleKnowledgeBankRoute,
+  handlePagesRoute,
+  isRecordValue,
+  type StoredKnowledgeDoc
+} from './mock-hindsight-kb.js'
+
+type StoredMemory = {
+  id: string
+  content: string
+  context?: string
+  documentId: string
+  tags: string[]
+  metadata: Record<string, string>
+}
+
+export type MockHindsightBehavior = {
+  reflectDelayMs: number
+  reflectStatus: number
+  pagesStatus: number
+  recallStatus: number
+  legacyPagesOnly: boolean
+  knowledgeBanksEnabled: boolean
+  bankConfigApiEnabled: boolean
+}
+
+export class MockHindsightServer {
+  private server: Server | null = null
+  baseUrl = ''
+  readonly behavior: MockHindsightBehavior = {
+    reflectDelayMs: 0,
+    reflectStatus: 200,
+    pagesStatus: 200,
+    recallStatus: 200,
+    legacyPagesOnly: false,
+    knowledgeBanksEnabled: true,
+    bankConfigApiEnabled: true
+  }
+
+  readonly banks = new Map<
+    string,
+    {
+      name?: string
+      knowledgeBanks: string[]
+      memories: StoredMemory[]
+      pages: { id: string; name: string; description?: string; snippet?: string }[]
+    }
+  >()
+
+  readonly knowledgeBanks = new Map<string, StoredKnowledgeDoc[]>()
+  readonly requests: { method: string; path: string; body?: unknown }[] = []
+
+  private ensureBankState(bankId: string) {
+    let state = this.banks.get(bankId)
+    if (!state) {
+      state = { name: bankId, knowledgeBanks: [], memories: [], pages: [] }
+      this.banks.set(bankId, state)
+    }
+    return state
+  }
+
+  async start(): Promise<string> {
+    this.server = createServer(async (req, res) => {
+      const bodyText = await this.readBody(req)
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const parsedBody: unknown = bodyText ? JSON.parse(bodyText) : undefined
+      const body = isRecordValue(parsedBody) ? parsedBody : undefined
+      this.requests.push({ method: req.method ?? 'GET', path: url.pathname, body })
+
+      const send = (status: number, payload: unknown) => {
+        res.statusCode = status
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify(payload))
+      }
+
+      if (url.pathname === '/health') {
+        return send(200, { status: 'healthy' })
+      }
+      if (url.pathname === '/v1/version') {
+        return send(200, {
+          api_version: '1.3.1',
+          features: {
+            observations: true,
+            knowledge_banks: this.behavior.knowledgeBanksEnabled,
+            bank_config_api: this.behavior.bankConfigApiEnabled
+          }
+        })
+      }
+      if (url.pathname.startsWith('/v1/default/knowledge-banks')) {
+        if (!this.behavior.knowledgeBanksEnabled) {
+          return send(404, { detail: 'Not Found' })
+        }
+        return handleKnowledgeBankRoute(
+          this.knowledgeBanks,
+          req.method ?? 'GET',
+          url.pathname,
+          body,
+          send
+        )
+      }
+      if (url.pathname === '/v1/default/banks' || url.pathname === '/v1/default/banks/') {
+        return send(200, {
+          banks: [...this.banks.entries()].map(([bank_id, state]) => ({
+            bank_id,
+            name: state.name ?? bank_id,
+            knowledge_banks: state.knowledgeBanks
+          }))
+        })
+      }
+      if (url.pathname.startsWith('/v1/default/banks/')) {
+        return this.handleMemoryBank(req.method ?? 'GET', url, body, send)
+      }
+      return send(404, { detail: 'Not Found' })
+    })
+
+    await new Promise<void>((resolve) => {
+      this.server!.listen(0, '127.0.0.1', () => resolve())
+    })
+    const addr = this.server.address()
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to resolve mock server address')
+    }
+    this.baseUrl = `http://127.0.0.1:${addr.port}`
+    return this.baseUrl
+  }
+
+  async stop(): Promise<void> {
+    if (!this.server) {
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.server!.close((err) => (err ? reject(err) : resolve()))
+    })
+    this.server = null
+  }
+
+  private async readBody(req: IncomingMessage): Promise<string> {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  private async handleMemoryBank(
+    method: string,
+    url: URL,
+    body: Record<string, unknown> | undefined,
+    send: (status: number, payload: unknown) => void
+  ): Promise<void> {
+    const parts = url.pathname.slice('/v1/default/banks/'.length).split('/').map(decodeURIComponent)
+    const bankId = parts[0]
+    const sub = parts.slice(1)
+
+    if (method === 'PUT' && sub.length === 0) {
+      const state = this.ensureBankState(bankId)
+      if (typeof body?.name === 'string') {
+        state.name = body.name
+      }
+      return send(200, { bank_id: bankId, name: state.name })
+    }
+
+    const bank = this.banks.get(bankId)
+    if (!bank) {
+      return send(404, { detail: `Bank '${bankId}' not found` })
+    }
+
+    if (sub[0] === 'config') {
+      if (method === 'GET') {
+        return send(200, {
+          bank_id: bankId,
+          config: { knowledge_banks: bank.knowledgeBanks },
+          overrides: { knowledge_banks: bank.knowledgeBanks }
+        })
+      }
+      if (method === 'PATCH') {
+        if (!this.behavior.bankConfigApiEnabled) {
+          return send(404, { detail: 'Not Found' })
+        }
+        const updates = isRecordValue(body?.updates) ? body.updates : {}
+        if (Array.isArray(updates.knowledge_banks)) {
+          bank.knowledgeBanks = updates.knowledge_banks.map(String)
+        }
+        return send(200, {
+          bank_id: bankId,
+          config: { knowledge_banks: bank.knowledgeBanks },
+          overrides: { knowledge_banks: bank.knowledgeBanks }
+        })
+      }
+    }
+
+    if (sub[0] === 'memories' && sub.length === 1) {
+      if (method === 'POST') {
+        const items = Array.isArray(body?.items) ? body.items.filter(isRecordValue) : []
+        for (const item of items) {
+          const docId = String(item.document_id ?? `doc-${bank.memories.length + 1}`)
+          if (item.update_mode === 'replace') {
+            bank.memories = bank.memories.filter((m) => m.documentId !== docId)
+          }
+          const metadata: Record<string, string> = {}
+          if (isRecordValue(item.metadata)) {
+            for (const [k, v] of Object.entries(item.metadata)) {
+              metadata[k] = String(v)
+            }
+          }
+          bank.memories.push({
+            id: `mem-${bank.memories.length + 1}`,
+            content: String(item.content ?? ''),
+            context: typeof item.context === 'string' ? item.context : undefined,
+            documentId: docId,
+            tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
+            metadata
+          })
+        }
+        return send(200, {
+          success: true,
+          bank_id: bankId,
+          items_count: items.length,
+          async: Boolean(body?.async),
+          operation_id: String(body?.operation_id ?? 'op-1')
+        })
+      }
+      if (method === 'DELETE') {
+        bank.memories = []
+        return send(200, { success: true })
+      }
+    }
+
+    if (sub[0] === 'memories' && sub[1] === 'recall' && method === 'POST') {
+      if (this.behavior.recallStatus !== 200) {
+        return send(this.behavior.recallStatus, { detail: 'recall error' })
+      }
+      const reqTags = Array.isArray(body?.tags) ? body.tags.map(String) : []
+      const q = String(body?.query ?? '').toLowerCase()
+      const matched = bank.memories.filter((m) => {
+        const tagOk = reqTags.length === 0 || m.tags.some((t) => reqTags.includes(t))
+        const textOk = !q || m.content.toLowerCase().includes(q)
+        return tagOk && textOk
+      })
+      const results = (matched.length > 0 ? matched : bank.memories).map((m) => ({
+        id: m.id,
+        text: m.content,
+        type: 'experience',
+        context: m.context,
+        tags: m.tags,
+        document_id: m.documentId
+      }))
+      return send(200, { results })
+    }
+
+    if (sub[0] === 'reflect' && method === 'POST') {
+      if (this.behavior.reflectDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, this.behavior.reflectDelayMs))
+      }
+      if (this.behavior.reflectStatus !== 200) {
+        return send(this.behavior.reflectStatus, { detail: 'reflect failed' })
+      }
+      const memLines = bank.memories.map((m) => m.content)
+      const kbLines = bank.knowledgeBanks.flatMap((kbId) =>
+        (this.knowledgeBanks.get(kbId) ?? []).map((d) => `[KB:${kbId}] ${d.text}`)
+      )
+      const combined = [...memLines, ...kbLines]
+      return send(200, {
+        text: combined.length > 0 ? combined.join('\n') : '',
+        based_on: { memories: bank.memories.map((m) => ({ id: m.id, text: m.content })) }
+      })
+    }
+
+    if (sub[0] === 'documents') {
+      if (method === 'GET' && sub.length === 1) {
+        const seen = new Map<string, StoredMemory>()
+        for (const m of bank.memories) {
+          seen.set(m.documentId, m)
+        }
+        const items = [...seen.values()].map((m) => ({
+          id: m.documentId,
+          bank_id: bankId,
+          tags: m.tags,
+          text_length: m.content.length,
+          memory_unit_count: 1
+        }))
+        return send(200, { items, total: items.length, limit: 50, offset: 0 })
+      }
+      if (method === 'DELETE' && sub.length >= 2) {
+        const docId = sub.slice(1).join('/')
+        bank.memories = bank.memories.filter((m) => m.documentId !== docId)
+        return send(200, { success: true })
+      }
+    }
+
+    const isLegacyPages = sub[0] === 'knowledge-base'
+    const isModernPages = sub[0] === 'pages'
+    if (isModernPages && this.behavior.legacyPagesOnly) {
+      return send(404, { detail: 'Not Found' })
+    }
+    if (isModernPages || isLegacyPages) {
+      if (this.behavior.pagesStatus !== 200) {
+        return send(this.behavior.pagesStatus, { detail: 'pages error' })
+      }
+      return handlePagesRoute(sub, url, bank.pages, isLegacyPages, send)
+    }
+
+    return send(404, { detail: 'Not Found' })
+  }
+}
