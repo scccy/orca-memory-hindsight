@@ -1,6 +1,7 @@
 # S08 Plugin Host Contract Proposal — Experience Acceptance (AC21 / AC24)
 
-Status: **draft aligned with host wiring draft v1 for alignment with the host (orca 二开)**.
+Status: **draft aligned with host wiring draft v1 and the host confirmation on original
+Provider/Bank/scope ownership fixation for alignment with the host (orca 二开)**.
 Host field names and transport are **not frozen**. The plugin accepts a configurable
 field-name map through `createHostTrustedContextAdapter(...)`; `HOST_V1_FIELD_NAMES` /
 `createHostV1ContextAdapter()` is the preset for the v1 draft below. Swapping in another
@@ -36,6 +37,7 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
 | --- | --- | --- | --- | --- |
 | Current caller | `caller` | `{ kind: 'worker' \| 'bot' \| 'user'; id: string }` | yes | Worker is rejected; Bot must match `botId` for default-mode decisions; human mode requires `kind === 'user'`. `actorId` and `sessionRole` never decide authorization. |
 | Target / dispatch-main Bot | `botId` | `string` | yes | Used to resolve the original Bot bank and compare ownership. |
+| Provider identity | **not in host v1 context** | plugin config `providerId` (default `'hindsight'`) | yes for ownership | Fixed from the trusted plugin Provider binding (MCP `x-orca-memory-provider` / Hook trusted plugin instance) at retain time; never read from request/headers. Included in tags, document ID and state namespace; switching Provider cannot drift ownership. |
 | Bot name / actor / session | `botName`, `actorId`, `sessionId`, `lineageRootId`, `sessionRole` | `string` | host context fields | Reused from `MemoryScopeContext`; not used to infer the decider. |
 | Project | `projectKey` (plus `projectName?`, `repoRoot?`) | `string` | optional | Never backfilled from the current directory/context. If present, candidates must carry the same fixed project ownership. |
 | Worktree | `worktreeId` | `string` | optional | Fixed at retain time. Never backfilled. A context without a worktree only matches candidates with no worktree ownership. |
@@ -61,7 +63,8 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
   `UNSUPPORTED_SCOPE`; it never falls back to the private bank or project KB. When a
   mapping is provided, promotion requires `botProject === 'rw'`, a matching project and
   the mapped original Bank; `botPrivate` cannot substitute.
-- **Mode:** default `'bot'`, persisted by plugin per `endpoint | bankId | projectKey`.
+- **Mode:** default `'bot'`, persisted by plugin per
+  `providerId | endpoint | bankId | projectKey`.
   - `'bot'` mode: only `caller.kind === 'bot' && caller.id === botId` may decide/promote.
   - `'human'` mode: only `caller.kind === 'user'` may decide/promote; the Bot's proxy
     attempts (even with forged request/header identities) are rejected with
@@ -71,11 +74,15 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
 
 ## 3. Original ownership and tag builder
 
-Ownership is fixed at retain time and verified per document on list/decide/promote. The
-single tag builder is `buildExperienceTags(ctx)`:
+Ownership is fixed at retain time from the trusted context, the original Provider
+(resolved from the trusted plugin Provider binding, not from the host v1 context or tool
+args), the resolved actual Bank and the write scope. It is verified per document on
+list/decide/promote and re-verified on retry. The single tag builder is
+`buildExperienceTags(ctx)`:
 
 ```
 scope:private | scope:project:<projectKey>
+provider:<providerId>
 bot:<targetBotId>
 bank:<bankId>
 project:<projectKey>      only when projectKey was present at retain time
@@ -85,15 +92,43 @@ dispatch:<dispatchId>
 wip
 ```
 
-Document ID: `experience::<botId>::<projectKey|->::<worktreeId|->::<runId>::<dispatchId>::<experienceId>`.
+Document ID:
+`experience::<providerId>::<botId>::<projectKey|->::<worktreeId|->::<runId>::<dispatchId>::<experienceId>`.
 Absent project/worktree are encoded as `-` and no corresponding tag is written. Values are
 **never backfilled** from the current context/directory. Candidate verification compares
-every fixed value against trusted context: `botId`, `bankId` (the listing bank),
-`runId`, `dispatchId`, and `projectKey`/`worktreeId` when context has them; when context
-has no project/worktree, candidates must have no such ownership. Conflicting/duplicate
-ownership tags reject the item. Ordinary notes and items from another run, dispatch,
-worktree, project or Bank are not candidates; selecting them returns
-`OWNERSHIP_MISMATCH`.
+every fixed value against trusted context and the current Provider binding: `providerId`,
+`botId`, `bankId` (the listing bank), `runId`, `dispatchId`, and `projectKey`/`worktreeId`
+when context has them; when context has no project/worktree, candidates must have no such
+ownership (one-sided worktree ownership is rejected). Conflicting/duplicate ownership tags
+reject the item. Ordinary notes and items from another Provider, run, dispatch, worktree,
+project or Bank are not candidates; selecting them returns `OWNERSHIP_MISMATCH`.
+Switching Provider or reassigning the Bot's Bank makes old candidates non-candidates and
+never rewrites their ownership.
+
+The plugin persists a full original-ownership snapshot with each decision:
+`{ providerId, botId, bankId, scope, projectKey?, worktreeId?, runId, dispatchId }`.
+Internal plugin example (redacted, never generated by the host or trusted from tool args):
+
+```json
+{
+  "providerId": "provider-a",
+  "botId": "bot-a",
+  "bankId": "bank-a",
+  "scope": "private",
+  "projectKey": "proj-p-hash16",
+  "worktreeId": "wt-w1",
+  "runId": "run-r1",
+  "dispatchId": "dispatch-d1"
+}
+```
+
+Retry after promotion removes temporary tags (`wip`, `run:*`, `worktree:*`): the
+permanent ownership tags (`scope:*`, `provider:*`, `bot:*`, `bank:*`, `project:*`,
+`dispatch:*`) must still match the persisted snapshot, so a retry can confirm an
+already-patched document and mark it promoted without a second PATCH or any bank/scope
+drift. If no matching document with matching permanent ownership is found, the item fails
+with `DOCUMENT_NOT_FOUND` / `OWNERSHIP_MISMATCH`; the plugin never falls back to another
+Bank, private bank or shared knowledge base.
 
 ## 4. Operations (`request`)
 
@@ -115,6 +150,7 @@ request are ignored.
 ```json
 {
   "ok": true,
+  "providerId": "hindsight",
   "bankId": "orca::bot::bot-main",
   "mode": "bot",
   "targetBotId": "bot-main",
@@ -124,9 +160,10 @@ request are ignored.
   "dispatchId": "D1",
   "items": [
     {
-      "documentId": "experience::bot-main::proj-alpha::W1::R1::D1::jia",
+      "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::jia",
       "bankId": "orca::bot::bot-main",
       "ownership": {
+        "providerId": "hindsight",
         "bankId": "orca::bot::bot-main",
         "botId": "bot-main",
         "scope": "private",
@@ -137,6 +174,7 @@ request are ignored.
       },
       "tags": [
         "scope:private",
+        "provider:hindsight",
         "bot:bot-main",
         "bank:orca::bot::bot-main",
         "project:proj-alpha",
@@ -162,6 +200,7 @@ request are ignored.
 
 | Field | Type | Optional | Meaning |
 | --- | --- | --- | --- |
+| `providerId` (top-level and `ownership`) | `string` | no | Original trusted plugin Provider binding fixed at retain time |
 | `documentId` | `string` | no | Independent Hindsight document per experience |
 | `bankId` | `string` | no | Candidate's original bank (listing bank) |
 | `ownership` | object | no | Verified bank/bot/scope/project?/worktree?/run/dispatch |
@@ -180,9 +219,10 @@ request are ignored.
   "ok": true,
   "mode": "human",
   "item": {
-    "documentId": "experience::bot-main::proj-alpha::W1::R1::D1::yi",
+    "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::yi",
     "bankId": "orca::bot::bot-main",
     "ownership": {
+      "providerId": "hindsight",
       "bankId": "orca::bot::bot-main",
       "botId": "bot-main",
       "scope": "private",
@@ -193,6 +233,7 @@ request are ignored.
     },
     "tags": [
       "scope:private",
+      "provider:hindsight",
       "bot:bot-main",
       "bank:orca::bot::bot-main",
       "project:proj-alpha",
@@ -224,8 +265,8 @@ Repeating the same decision is idempotent. Changing an already-promoted decision
   "hasFailures": true,
   "allAcceptedPromoted": false,
   "items": [
-    { "documentId": "experience::bot-main::proj-alpha::W1::R1::D1::jia", "decision": "accepted", "promotion": "promoted", "writeStatus": "complete" },
-    { "documentId": "experience::bot-main::proj-alpha::W1::R1::D1::yi", "decision": "accepted", "promotion": "failed", "promotionError": "PATCH /v1/default/banks/.../documents/... returned 500", "writeStatus": "complete" }
+    { "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::jia", "decision": "accepted", "promotion": "promoted", "writeStatus": "complete" },
+    { "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::yi", "decision": "accepted", "promotion": "failed", "promotionError": "PATCH /v1/default/banks/.../documents/... returned 500", "writeStatus": "complete" }
   ]
 }
 ```
@@ -235,7 +276,9 @@ Repeating the same decision is idempotent. Changing an already-promoted decision
   atomic, so `hasFailures` / per-item `promotion` distinguish partial failure.
 - Retrying `promote` skips already-promoted items (no repeated tag PATCH, no duplicate
   documents, accepted set unchanged) and retries failed/pending items after recomputing
-  ownership and current permissions.
+  ownership and current permissions. If a previous attempt removed the temporary tags but
+  failed to persist promotion state, retry validates the persisted original ownership
+  against the permanent tags and recovers the item as promoted without another PATCH.
 - A successful promotion removes only `wip`, `run:<runId>` and `worktree:<worktreeId>`
   (when the context has a worktree) from that document via
   `PATCH .../documents/{documentId}` with `remove_tags`. It never adds tags, creates
@@ -267,7 +310,7 @@ failures in `promote` (or propagate as transport errors where no item result exi
 | `DECIDER_UNAUTHORIZED` | 403 | Wrong decider for current mode (e.g. Bot in human mode, user in default Bot mode, other Bot) | `caller_not_allowed` |
 | `MODE_SWITCH_UNAUTHORIZED` | 403 | Non-user attempted to switch mode | `caller_not_allowed` |
 | `MODE_MISMATCH` | 409 | Optional trusted `reviewMode` hint disagrees with plugin-persisted mode | — |
-| `OWNERSHIP_MISMATCH` | 404 / 409 | Document is not a pending experience of this target bank + bot + scope + project + worktree + run + dispatch (old run, other dispatch/worktree/project/bank, ordinary note, already promoted) | — |
+| `OWNERSHIP_MISMATCH` | 404 / 409 | Document is not a pending experience of this target provider + bank + bot + scope + project + worktree + run + dispatch (old run, other Provider/dispatch/worktree/project/bank, ordinary note, already promoted, one-sided worktree) | — |
 | `ALREADY_PROMOTED` | 409 | Attempt to change decision after promotion | — |
 | `UNSUPPORTED_SCOPE` | 403 / 422 | Per-item promotion failure: project-scope candidate without a configured project-scope Bank mapping (or mapping mismatch) | — |
 | `UNSUPPORTED_OPERATION` | 400 | Unknown `op` | — |
@@ -297,7 +340,7 @@ Sample plugin rejection:
   "error": {
     "code": "OWNERSHIP_MISMATCH",
     "message": "Document is not a pending experience of dispatch 'D1' in this run/worktree/bank",
-    "documentId": "experience::bot-main::proj-alpha::W1::R0::D0::old-run"
+    "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R0::D0::old-run"
   }
 }
 ```
@@ -306,8 +349,9 @@ Sample plugin rejection:
 
 - Plugin persistent state is stored under `storageKey = hindsight.experienceAcceptance.v1`
   (through `orca.storage` / provided `acceptanceStorage`) as an envelope keyed by
-  `endpoint | bankId | projectKey`, containing `mode` and per-document decisions with
-  promotion status/error. Persistent accepted list allows restart and idempotent retry.
+  `providerId | endpoint | bankId | projectKey`, containing `mode` and per-document
+  decisions with promotion status/error and the persisted original-ownership snapshot.
+  Persistent accepted list allows restart, ownership verification and idempotent retry.
 - Candidate documents live in the target Bot's Hindsight bank (or a trusted configured
   project-scope bank). Host-side write receipt id/uri is not required; the candidate list
   is enumerated from Hindsight document listing per dispatch. The plugin verifies
@@ -323,10 +367,13 @@ Sample plugin rejection:
 
 ## 8. Executable host-alignment / integration steps
 
-1. **Confirm adapter preset:** the host v1 preset is `createHostV1ContextAdapter()`
-   (fields: `botId`, `caller{kind,id}`, `projectKey?`, `worktreeId?`, `runId?`,
-   `dispatchId?`, four-scope `permissions`). If the host final schema differs, supply a
-   field-name map to `createHostTrustedContextAdapter(...)` rather than freezing names.
+1. **Confirm adapter preset and Provider binding:** the host v1 preset is
+   `createHostV1ContextAdapter()` (fields: `botId`, `caller{kind,id}`, `projectKey?`,
+   `worktreeId?`, `runId?`, `dispatchId?`, four-scope `permissions`). Configure the
+   trusted plugin Provider binding name as `providerId` on the provider/acceptance service
+   (default `'hindsight'`); it is not a host context field. If the host final schema
+   differs, supply a field-name map to `createHostTrustedContextAdapter(...)` rather than
+   freezing names.
 2. **Resolve dispatch in host entry:** host reads its trusted `MemoryScopeContext` and
    resolves original dispatch by `targetDispatchId`; rejects expired/revoked/impersonated/
    worker/unknown dispatch/unauthorized project before plugin. Return the v1 host entry
@@ -364,12 +411,17 @@ Sample plugin rejection:
 decider rules and switch persistence, worker/missing-caller/missing-dispatch rejection,
 forged request/header rejection, host entry pre-forward rejection with zero forwarding,
 host v1 permission/scope rules (`botPrivate=rw` vs `botProject=rw`, unmapped/mapped project
-scope), partial promotion failure and per-document retry, idempotent retry without
-duplicate documents or visibility expansion, incomplete retain write blocking promotion,
-same worktree run isolation, history-less topic recall only accepted items, project
-knowledge bank/link snapshot unchanged.
+scope), Provider/Bank/scope/project/worktree/run/dispatch ownership fixation,
+Provider-switch and Bank-reassignment non-drift, one-sided no-worktree rejection,
+partial promotion failure and per-document retry, recovery from persisted original
+ownership after temporary tags were removed (including state-write failure retry),
+idempotent retry without duplicate documents or visibility expansion, incomplete retain
+write blocking promotion, same worktree run isolation, history-less topic recall only
+accepted items, project knowledge bank/link snapshot unchanged.
 
 **Not verified here:** real host (orca 二开) integration and final field names, real
 Hindsight service behavior/version compatibility, real OpenViking, real
 authentication/credential flow, direct Hindsight MCP/reflect recall outside the plugin
-recall filter, and cross-service end-to-end operation.
+recall filter, **positive project-scope promotion against a real host-v1 Bot project
+Bank** (host v1 has no separate Bot project Bank naming/vendor scope tag; only the
+isolated hypothetical mapping path is tested), and cross-service end-to-end operation.

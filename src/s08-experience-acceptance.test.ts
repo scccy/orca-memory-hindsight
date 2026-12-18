@@ -32,6 +32,7 @@ const REVIEWER_USER = { kind: 'user' as const, id: 'user-accept' }
 const USER_ACCEPT = { kind: 'user' as const, id: 'user-accept' }
 const WORKER_CALLER = { kind: 'worker' as const, id: 'worker-codex-d1' }
 const AC24_TOPIC = 'S08-AC24-TOPIC'
+const DEFAULT_PROVIDER_ID = 'hindsight'
 
 type AnyResult = { ok: true } | ExperienceAcceptanceFailure
 
@@ -101,15 +102,21 @@ describe('S08 experience acceptance (plugin side)', () => {
 
   function rememberProvider(
     shared: HindsightOutboxStorage,
-    endpointUrl = endpoint
+    endpointUrl = endpoint,
+    providerId = DEFAULT_PROVIDER_ID
   ): HindsightMemoryProvider {
     return new HindsightMemoryProvider({
       adminConfig: { endpoint: endpointUrl },
-      acceptanceStorage: shared
+      acceptanceStorage: shared,
+      providerId
     })
   }
 
-  function ownershipOf(ctx: MockHostV1Context): {
+  function ownershipOf(
+    ctx: MockHostV1Context,
+    providerId = DEFAULT_PROVIDER_ID
+  ): {
+    providerId: string
     targetBotId: string
     projectKey?: string
     worktreeId?: string
@@ -117,6 +124,7 @@ describe('S08 experience acceptance (plugin side)', () => {
     dispatchId: string
   } {
     return {
+      providerId,
       targetBotId: ctx.botId,
       ...(ctx.projectKey !== undefined ? { projectKey: ctx.projectKey } : {}),
       ...(ctx.worktreeId !== undefined ? { worktreeId: ctx.worktreeId } : {}),
@@ -125,8 +133,12 @@ describe('S08 experience acceptance (plugin side)', () => {
     }
   }
 
-  function docIdFor(ctx: MockHostV1Context, experienceId: string): string {
-    return experienceDocumentId(ownershipOf(ctx), experienceId)
+  function docIdFor(
+    ctx: MockHostV1Context,
+    experienceId: string,
+    providerId = DEFAULT_PROVIDER_ID
+  ): string {
+    return experienceDocumentId(ownershipOf(ctx, providerId), experienceId)
   }
 
   function seedExperience(
@@ -137,9 +149,10 @@ describe('S08 experience acceptance (plugin side)', () => {
       bankId?: string
       pending?: boolean
       scope?: 'private' | 'project'
+      providerId?: string
     } = {}
   ): string {
-    const ownership = ownershipOf(ctx)
+    const ownership = ownershipOf(ctx, options.providerId ?? DEFAULT_PROVIDER_ID)
     const docId = experienceDocumentId(ownership, experienceId)
     const bankId = options.bankId ?? bankFor(ctx.botId)
     server.seedDocument(bankId, {
@@ -679,6 +692,100 @@ describe('S08 experience acceptance (plugin side)', () => {
       expect(docTags(treeDoc) ?? []).toContain('wip')
     })
 
+    it('S08-AC21 no-worktree ownership rejects one-sided worktree tags and never backfills from the current context', async () => {
+      const noTree = trusted({
+        projectKey: PROJECT,
+        worktreeId: null,
+        caller: { kind: 'bot', id: TARGET_BOT }
+      })
+      const tree = trusted()
+      const noTreeNode = seedExperience(noTree, 'one-sided-no-tree', 'S08-AC21-ONE-SIDED-NO-TREE')
+      const treeNode = seedExperience(tree, 'one-sided-tree', 'S08-AC21-ONE-SIDED-TREE')
+
+      expect(docTags(noTreeNode) ?? []).not.toContain('worktree:W1')
+      expect(docTags(treeNode) ?? []).toContain('worktree:W1')
+      expect(requireOk(await host.list(noTree)).items.map((item) => item.documentId)).toEqual([
+        noTreeNode
+      ])
+      expect(requireOk(await host.list(tree)).items.map((item) => item.documentId)).toEqual([
+        treeNode
+      ])
+
+      expect(requireFailure(await host.decide(noTree, treeNode, 'accept')).code).toBe(
+        'OWNERSHIP_MISMATCH'
+      )
+      expect(requireFailure(await host.decide(tree, noTreeNode, 'accept')).code).toBe(
+        'OWNERSHIP_MISMATCH'
+      )
+      expect(patchRequests()).toHaveLength(0)
+      expect(docTags(noTreeNode) ?? []).toContain('wip')
+      expect(docTags(treeNode) ?? []).toContain('wip')
+    })
+
+    it('S08-AC21 provider and bank ownership is fixed at retain time; switching Provider or Bank cannot drift', async () => {
+      const shared = createMemoryOutboxStorage()
+      const providerA = rememberProvider(shared, endpoint, 'provider-a')
+      const hostA = createMockHostChannel(providerA.experienceAcceptance)
+      const jia = seedExperience(trusted(), 'provider-jia', 'S08-AC21-PROVIDER-JIA', {
+        providerId: 'provider-a'
+      })
+      expect(docTags(jia) ?? []).toContain('provider:provider-a')
+      const listedA = requireOk(await hostA.list(trusted()))
+      expect(listedA.providerId).toBe('provider-a')
+      expect(listedA.items[0]?.ownership).toMatchObject({
+        providerId: 'provider-a',
+        bankId: bankFor(TARGET_BOT)
+      })
+      expect(requireOk(await hostA.decide(trusted(), jia, 'accept')).item.decision).toBe(
+        'accepted'
+      )
+
+      const providerB = rememberProvider(shared, endpoint, 'provider-b')
+      const hostB = createMockHostChannel(providerB.experienceAcceptance)
+      expect(requireOk(await hostB.list(trusted())).items).toEqual([])
+      expect(requireFailure(await hostB.decide(trusted(), jia, 'accept')).code).toBe(
+        'OWNERSHIP_MISMATCH'
+      )
+      expect(requireOk(await hostB.promote(trusted())).items).toEqual([])
+      expect(patchRequests()).toHaveLength(0)
+      expect(docTags(jia) ?? []).toContain('wip')
+
+      const promotedA = requireOk(await hostA.promote(trusted()))
+      expect(promotedA.hasFailures).toBe(false)
+      expect(promotedA.items).toEqual([
+        { documentId: jia, decision: 'accepted', promotion: 'promoted', writeStatus: 'complete' }
+      ])
+      expect(docTags(jia) ?? []).toEqual(
+        expect.arrayContaining([
+          'provider:provider-a',
+          `bot:${TARGET_BOT}`,
+          `bank:${bankFor(TARGET_BOT)}`,
+          'scope:private',
+          `project:${PROJECT}`,
+          'dispatch:D1'
+        ])
+      )
+      expect(docTags(jia) ?? []).not.toContain('wip')
+      expect(patchRequests()).toHaveLength(1)
+
+      // A different Bank for the same Provider/Bot cannot see or promote the
+      // original document or reuse its acceptance state.
+      const driftedProvider = new HindsightMemoryProvider({
+        adminConfig: { endpoint },
+        acceptanceStorage: shared,
+        providerId: 'provider-a',
+        botConfig: { memoryBankId: 'bank-reassigned' }
+      })
+      const driftedHost = createMockHostChannel(driftedProvider.experienceAcceptance)
+      expect(requireOk(await driftedHost.list(trusted())).items).toEqual([])
+      expect(requireFailure(await driftedHost.decide(trusted(), jia, 'accept')).code).toBe(
+        'OWNERSHIP_MISMATCH'
+      )
+      expect(requireOk(await driftedHost.promote(trusted())).items).toEqual([])
+      expect(patchRequests()).toHaveLength(1)
+      expect(docTags(jia) ?? []).not.toContain('wip')
+    })
+
     it('S08-AC21 mock host entry rejects unauthorized callers before the plugin and forwards only trusted v1 business args', async () => {
       const jia = seedExperience(trusted(), 'jia', 'S08-AC21-ENTRY-JIA 待验收甲')
       seedExperience(
@@ -1159,6 +1266,69 @@ describe('S08 experience acceptance (plugin side)', () => {
       const repeated = requireOk(await host.promote(trusted()))
       expect(repeated.allAcceptedPromoted).toBe(true)
       expect(patchRequests()).toHaveLength(patchCount)
+    })
+
+    it('S08-AC24 promotion retry recovers from persisted original ownership after temporary tags were removed', async () => {
+      const baseStorage = createMemoryOutboxStorage()
+      let failNextSet = false
+      const flakyStorage: HindsightOutboxStorage = {
+        get: (key) => baseStorage.get(key),
+        set: async (key, value) => {
+          if (failNextSet) {
+            failNextSet = false
+            throw new Error('state write failed after tag patch')
+          }
+          await baseStorage.set(key, value)
+        },
+        delete: (key) => baseStorage.delete?.(key) ?? Promise.resolve()
+      }
+      const flakyProvider = new HindsightMemoryProvider({
+        adminConfig: { endpoint },
+        acceptanceStorage: flakyStorage
+      })
+      const flakyHost = createMockHostChannel(flakyProvider.experienceAcceptance)
+      const jia = seedExperience(trusted(), 'recover-jia', 'S08-AC24-RECOVER-JIA 晋升后重试')
+      expect(requireOk(await flakyHost.decide(trusted(), jia, 'accept')).item.decision).toBe(
+        'accepted'
+      )
+
+      failNextSet = true
+      await expect(flakyHost.promote(trusted())).rejects.toThrow('state write failed after tag patch')
+      // The Hindsight PATCH succeeded, but the plugin's promotion state write
+      // failed; the document now has only permanent ownership tags.
+      expect(patchRequests()).toHaveLength(1)
+      const tagsAfterPatch = docTags(jia) ?? []
+      expect(tagsAfterPatch).not.toContain('wip')
+      expect(tagsAfterPatch).not.toContain('run:R1')
+      expect(tagsAfterPatch).not.toContain('worktree:W1')
+      expect(tagsAfterPatch).toEqual(
+        expect.arrayContaining([
+          'provider:hindsight',
+          `bot:${TARGET_BOT}`,
+          `bank:${bankFor(TARGET_BOT)}`,
+          'scope:private',
+          `project:${PROJECT}`,
+          'dispatch:D1'
+        ])
+      )
+      expect(requireOk(await flakyHost.list(trusted())).items).toEqual([])
+
+      // A healthy restart recovers the accepted item from its persisted
+      // ownership snapshot and permanent tags without re-patching.
+      const recoveryProvider = rememberProvider(baseStorage)
+      const recoveryHost = createMockHostChannel(recoveryProvider.experienceAcceptance)
+      const recovered = requireOk(await recoveryHost.promote(trusted()))
+      expect(recovered.hasFailures).toBe(false)
+      expect(recovered.allAcceptedPromoted).toBe(true)
+      expect(recovered.items).toEqual([
+        { documentId: jia, decision: 'accepted', promotion: 'promoted', writeStatus: 'complete' }
+      ])
+      expect(patchRequests()).toHaveLength(1)
+      expect(docTags(jia) ?? []).not.toContain('wip')
+      expect(requireOk(await recoveryHost.promote(trusted())).items).toEqual([
+        { documentId: jia, decision: 'accepted', promotion: 'promoted', writeStatus: 'complete' }
+      ])
+      expect(patchRequests()).toHaveLength(1)
     })
 
     it('S08-AC24 host v1 permissions: private promotion requires botPrivate=rw; botProject=rw cannot substitute; project scope requires mapping and botProject=rw', async () => {

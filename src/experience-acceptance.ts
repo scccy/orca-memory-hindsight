@@ -16,6 +16,7 @@ import { botMemoryBankId } from './bank-scope.js'
 
 export const EXPERIENCE_ACCEPTANCE_STORAGE_KEY = 'hindsight.experienceAcceptance.v1'
 export const EXPERIENCE_WIP_TAG = 'wip'
+export const DEFAULT_EXPERIENCE_PROVIDER_ID = 'hindsight'
 
 export const EXPERIENCE_DECISION_ACTIONS = ['accept', 'reject'] as const
 export type ExperienceDecisionAction = (typeof EXPERIENCE_DECISION_ACTIONS)[number]
@@ -36,6 +37,7 @@ export type ExperienceOwnershipContext = Pick<
   HostTrustedContext,
   'targetBotId' | 'runId' | 'dispatchId'
 > & {
+  providerId: string
   projectKey?: string
   worktreeId?: string
 }
@@ -45,6 +47,10 @@ export type ExperienceScope = 'private' | 'project'
 export type ExperienceTagContext = ExperienceOwnershipContext & {
   bankId?: string
   scope?: ExperienceScope
+}
+
+export function experienceProviderTag(providerId: string): string {
+  return `provider:${providerId}`
 }
 
 export function experienceRunTag(runId: string): string {
@@ -68,6 +74,10 @@ export function experienceWorktreeTag(worktreeId: string): string {
  * the current directory or context.
  */
 export function buildExperienceTags(ctx: ExperienceTagContext): string[] {
+  const providerId = ctx.providerId.trim()
+  if (providerId === '') {
+    throw new Error('Experience ownership tags require a non-empty providerId')
+  }
   const scope: ExperienceScope = ctx.scope ?? 'private'
   if (scope === 'project' && (ctx.projectKey === undefined || ctx.projectKey === '')) {
     throw new Error('Project-scope experience tags require projectKey')
@@ -75,6 +85,7 @@ export function buildExperienceTags(ctx: ExperienceTagContext): string[] {
   const bankId = ctx.bankId ?? botMemoryBankId(ctx.targetBotId)
   return [
     scope === 'private' ? 'scope:private' : `scope:project:${ctx.projectKey}`,
+    experienceProviderTag(providerId),
     `bot:${ctx.targetBotId}`,
     `bank:${bankId}`,
     ...(ctx.projectKey !== undefined ? [`project:${ctx.projectKey}`] : []),
@@ -89,7 +100,7 @@ export function experienceDocumentId(
   ctx: ExperienceOwnershipContext,
   experienceId: string
 ): string {
-  return `experience::${ctx.targetBotId}::${ctx.projectKey ?? '-'}::${ctx.worktreeId ?? '-'}::${ctx.runId}::${ctx.dispatchId}::${experienceId}`
+  return `experience::${ctx.providerId}::${ctx.targetBotId}::${ctx.projectKey ?? '-'}::${ctx.worktreeId ?? '-'}::${ctx.runId}::${ctx.dispatchId}::${experienceId}`
 }
 
 export type ExperienceAcceptanceErrorCode =
@@ -116,6 +127,7 @@ export type ExperienceAcceptanceFailure = {
 }
 
 export type ExperienceOwnership = {
+  providerId: string
   bankId: string
   botId: string
   scope: ExperienceScope
@@ -145,6 +157,7 @@ export type ExperienceCandidate = {
 
 export type ExperienceCandidateListResult = {
   ok: true
+  providerId: string
   bankId: string
   mode: AcceptanceMode
   targetBotId: string
@@ -207,6 +220,12 @@ export type ExperienceAcceptanceCallOptions = {
 export type HindsightExperienceAcceptanceOptions = {
   client: HindsightHttpClient
   endpoint: string
+  /**
+   * Trusted plugin Provider binding identity (from the original host Provider
+   * instance/config, never from tool parameters or HTTP headers). Defaults to
+   * the built-in Hindsight binding when the host does not configure one.
+   */
+  providerId?: string
   resolveBankId: (botId: string) => string
   /**
    * Optional future Bot project-scope Bank mapping. Without a mapping,
@@ -231,6 +250,8 @@ type PersistedDecision = {
   promotion: 'pending' | 'promoted' | 'failed' | 'not_applicable'
   promotionError?: string
   promotedAt?: string
+  /** Fixed original ownership recovered on every promotion retry. */
+  ownership: ExperienceOwnership
 }
 
 type NamespaceState = {
@@ -267,6 +288,43 @@ function hasBankWritePermission(permissions: HostTrustedContext['permissions']):
   return permissions.botPrivate === 'rw' || permissions.botProject === 'rw'
 }
 
+function parsePersistedOwnership(raw: unknown): ExperienceOwnership | null {
+  if (!isRecord(raw)) {
+    return null
+  }
+  const { providerId, bankId, botId, scope, projectKey, worktreeId, runId, dispatchId } = raw
+  if (
+    typeof providerId !== 'string' ||
+    providerId.trim() === '' ||
+    typeof bankId !== 'string' ||
+    bankId.trim() === '' ||
+    typeof botId !== 'string' ||
+    botId.trim() === '' ||
+    (scope !== 'private' && scope !== 'project') ||
+    (projectKey !== undefined && (typeof projectKey !== 'string' || projectKey === '')) ||
+    (worktreeId !== undefined && (typeof worktreeId !== 'string' || worktreeId === '')) ||
+    typeof runId !== 'string' ||
+    runId.trim() === '' ||
+    typeof dispatchId !== 'string' ||
+    dispatchId.trim() === ''
+  ) {
+    return null
+  }
+  if (scope === 'project' && projectKey === undefined) {
+    return null
+  }
+  return {
+    providerId,
+    bankId,
+    botId,
+    scope,
+    ...(projectKey !== undefined ? { projectKey } : {}),
+    ...(worktreeId !== undefined ? { worktreeId } : {}),
+    runId,
+    dispatchId
+  }
+}
+
 function parseStore(raw: unknown): AcceptanceStore {
   const store: AcceptanceStore = { version: 1, namespaces: {} }
   if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.namespaces)) {
@@ -295,6 +353,10 @@ function parseStore(raw: unknown): AcceptanceStore {
         ) {
           continue
         }
+        const ownership = parsePersistedOwnership(entry.ownership)
+        if (!ownership) {
+          continue
+        }
         const deciderKind: HostCallerKind =
           entry.deciderKind === 'user'
             ? 'user'
@@ -320,7 +382,8 @@ function parseStore(raw: unknown): AcceptanceStore {
           ...(typeof entry.promotionError === 'string'
             ? { promotionError: entry.promotionError }
             : {}),
-          ...(typeof entry.promotedAt === 'string' ? { promotedAt: entry.promotedAt } : {})
+          ...(typeof entry.promotedAt === 'string' ? { promotedAt: entry.promotedAt } : {}),
+          ownership
         }
       }
     }
@@ -375,6 +438,7 @@ function collectTagValues(tags: string[], prefix: string): string[] {
 
 function parseCandidateOwnership(
   ctx: HostTrustedContext,
+  providerId: string,
   listingBankId: string,
   tags: string[]
 ): ExperienceOwnership | null {
@@ -400,6 +464,10 @@ function parseCandidateOwnership(
       return null
     }
   } else {
+    return null
+  }
+  const providerTags = collectTagValues(tags, 'provider:')
+  if (providerTags.length !== 1 || providerTags[0] !== providerId) {
     return null
   }
   const botTags = collectTagValues(tags, 'bot:')
@@ -444,6 +512,7 @@ function parseCandidateOwnership(
     }
   }
   return {
+    providerId,
     bankId: listingBankId,
     botId: ctx.targetBotId,
     scope,
@@ -452,6 +521,115 @@ function parseCandidateOwnership(
     runId: ctx.runId,
     dispatchId: ctx.dispatchId
   }
+}
+
+type PermanentOwnershipTags = {
+  providerId: string
+  bankId: string
+  botId: string
+  scope: ExperienceScope
+  projectKey?: string
+  dispatchId: string
+}
+
+/**
+ * Parse the ownership tags that survive promotion (provider/bot/bank/scope/
+ * project/dispatch) so a retry after temporary tags were removed can verify the
+ * original document rather than trusting the request or current directory.
+ */
+function parsePermanentOwnership(
+  ctx: HostTrustedContext,
+  providerId: string,
+  listingBankId: string,
+  tags: string[]
+): PermanentOwnershipTags | null {
+  const scopeTags = collectTagValues(tags, 'scope:')
+  if (scopeTags.length !== 1) {
+    return null
+  }
+  const scopeValue = scopeTags[0]
+  if (scopeValue === undefined) {
+    return null
+  }
+  let scope: ExperienceScope
+  let scopeProjectKey: string | undefined
+  if (scopeValue === 'private') {
+    scope = 'private'
+  } else if (scopeValue.startsWith('project:')) {
+    scope = 'project'
+    scopeProjectKey = scopeValue.slice('project:'.length)
+    if (scopeProjectKey === '') {
+      return null
+    }
+  } else {
+    return null
+  }
+  const providerTags = collectTagValues(tags, 'provider:')
+  if (providerTags.length !== 1 || providerTags[0] !== providerId) {
+    return null
+  }
+  const botTags = collectTagValues(tags, 'bot:')
+  if (botTags.length !== 1 || botTags[0] !== ctx.targetBotId) {
+    return null
+  }
+  const bankTags = collectTagValues(tags, 'bank:')
+  if (bankTags.length !== 1 || bankTags[0] !== listingBankId) {
+    return null
+  }
+  const dispatchTags = collectTagValues(tags, 'dispatch:')
+  if (dispatchTags.length !== 1 || dispatchTags[0] !== ctx.dispatchId) {
+    return null
+  }
+  const projectTags = collectTagValues(tags, 'project:')
+  let projectKey: string | undefined
+  if (ctx.projectKey !== undefined) {
+    if (projectTags.length !== 1 || projectTags[0] !== ctx.projectKey) {
+      return null
+    }
+    projectKey = ctx.projectKey
+  } else if (projectTags.length !== 0) {
+    return null
+  }
+  if (scope === 'project') {
+    if (scopeProjectKey === undefined || scopeProjectKey !== projectKey) {
+      return null
+    }
+  }
+  return {
+    providerId,
+    bankId: listingBankId,
+    botId: ctx.targetBotId,
+    scope,
+    ...(projectKey !== undefined ? { projectKey } : {}),
+    dispatchId: ctx.dispatchId
+  }
+}
+
+function permanentOwnershipMatches(
+  permanent: PermanentOwnershipTags,
+  ownership: ExperienceOwnership
+): boolean {
+  return (
+    permanent.providerId === ownership.providerId &&
+    permanent.bankId === ownership.bankId &&
+    permanent.botId === ownership.botId &&
+    permanent.scope === ownership.scope &&
+    permanent.projectKey === ownership.projectKey &&
+    permanent.dispatchId === ownership.dispatchId
+  )
+}
+
+function ownershipEquals(a: ExperienceOwnership, b: ExperienceOwnership): boolean {
+  return (
+    a.providerId === b.providerId &&
+    a.bankId === b.bankId &&
+    a.botId === b.botId &&
+    a.scope === b.scope &&
+    a.projectKey === b.projectKey &&
+    a.worktreeId === b.worktreeId &&
+    a.runId === b.runId &&
+    a.dispatchId === b.dispatchId
+  )
 }
 
 function isWriteComplete(doc: HindsightDocumentListItem): boolean {
@@ -474,6 +652,7 @@ function promotionRemovalTags(ctx: HostTrustedContext): string[] {
 
 export class HindsightExperienceAcceptance {
   readonly storageKey: string
+  readonly providerId: string
   private readonly client: HindsightHttpClient
   private readonly endpoint: string
   private readonly resolveBankId: (botId: string) => string
@@ -484,6 +663,11 @@ export class HindsightExperienceAcceptance {
   constructor(options: HindsightExperienceAcceptanceOptions) {
     this.client = options.client
     this.endpoint = options.endpoint.replace(/\/+$/, '')
+    const providerId = (options.providerId ?? DEFAULT_EXPERIENCE_PROVIDER_ID).trim()
+    if (providerId === '') {
+      throw new Error('Experience acceptance requires a non-empty providerId')
+    }
+    this.providerId = providerId
     this.resolveBankId = options.resolveBankId
     this.resolveProjectScopeBankId = options.resolveProjectScopeBankId
     this.storage = options.storage ?? createMemoryOutboxStorage()
@@ -604,7 +788,7 @@ export class HindsightExperienceAcceptance {
   }
 
   private namespaceKey(bankId: string, projectKey?: string): string {
-    return `${this.endpoint}|${bankId}|${projectKey ?? ''}`
+    return `${this.providerId}|${this.endpoint}|${bankId}|${projectKey ?? ''}`
   }
 
   private assertNotWorker(ctx: HostTrustedContext): void {
@@ -759,11 +943,10 @@ export class HindsightExperienceAcceptance {
     }
   }
 
-  private async computeCandidateItems(
+  private async scanBankDocuments(
     ctx: HostTrustedContext,
-    privateBankId: string,
-    state: NamespaceState
-  ): Promise<ExperienceCandidate[]> {
+    privateBankId: string
+  ): Promise<{ bankId: string; docs: HindsightDocumentListItem[] }[]> {
     const bankIds = [privateBankId]
     if (ctx.projectKey !== undefined && this.resolveProjectScopeBankId) {
       const mapped = this.resolveProjectScopeBankId({
@@ -774,12 +957,28 @@ export class HindsightExperienceAcceptance {
         bankIds.push(mapped)
       }
     }
+    const scanned: { bankId: string; docs: HindsightDocumentListItem[] }[] = []
+    for (const listingBankId of bankIds) {
+      scanned.push({ bankId: listingBankId, docs: await this.listAllDocuments(listingBankId) })
+    }
+    return scanned
+  }
+
+  private buildCandidateItems(
+    ctx: HostTrustedContext,
+    scanned: { bankId: string; docs: HindsightDocumentListItem[] }[],
+    state: NamespaceState
+  ): ExperienceCandidate[] {
     const items: ExperienceCandidate[] = []
     const seen = new Set<string>()
-    for (const listingBankId of bankIds) {
-      const docs = await this.listAllDocuments(listingBankId)
+    for (const { bankId: listingBankId, docs } of scanned) {
       for (const doc of docs) {
-        const ownership = parseCandidateOwnership(ctx, listingBankId, doc.tags ?? [])
+        const ownership = parseCandidateOwnership(
+          ctx,
+          this.providerId,
+          listingBankId,
+          doc.tags ?? []
+        )
         if (!ownership) {
           continue
         }
@@ -795,6 +994,63 @@ export class HindsightExperienceAcceptance {
     return items
   }
 
+  private async computeCandidateItems(
+    ctx: HostTrustedContext,
+    privateBankId: string,
+    state: NamespaceState
+  ): Promise<ExperienceCandidate[]> {
+    const scanned = await this.scanBankDocuments(ctx, privateBankId)
+    return this.buildCandidateItems(ctx, scanned, state)
+  }
+
+  /**
+   * Verify persisted original ownership against the original Provider, the
+   * trusted current context and the current bank/scope mapping. A mismatch
+   * never falls back to another bank or to the shared knowledge base.
+   */
+  private checkPersistedOwnership(
+    ownership: ExperienceOwnership,
+    ctx: HostTrustedContext,
+    privateBankId: string
+  ): 'ok' | 'OWNERSHIP_MISMATCH' | 'UNSUPPORTED_SCOPE' {
+    if (
+      ownership.providerId !== this.providerId ||
+      ownership.botId !== ctx.targetBotId ||
+      ownership.runId !== ctx.runId ||
+      ownership.dispatchId !== ctx.dispatchId
+    ) {
+      return 'OWNERSHIP_MISMATCH'
+    }
+    if (ctx.projectKey === undefined) {
+      if (ownership.projectKey !== undefined) {
+        return 'OWNERSHIP_MISMATCH'
+      }
+    } else if (ownership.projectKey !== ctx.projectKey) {
+      return 'OWNERSHIP_MISMATCH'
+    }
+    if (ctx.worktreeId === undefined) {
+      if (ownership.worktreeId !== undefined) {
+        return 'OWNERSHIP_MISMATCH'
+      }
+    } else if (ownership.worktreeId !== ctx.worktreeId) {
+      return 'OWNERSHIP_MISMATCH'
+    }
+    if (ownership.scope === 'private') {
+      return ownership.bankId === privateBankId ? 'ok' : 'OWNERSHIP_MISMATCH'
+    }
+    if (ctx.projectKey === undefined || ownership.projectKey !== ctx.projectKey) {
+      return 'OWNERSHIP_MISMATCH'
+    }
+    const mappedBankId = this.resolveProjectScopeBankId?.({
+      targetBotId: ctx.targetBotId,
+      projectKey: ctx.projectKey
+    })
+    if (!mappedBankId) {
+      return 'UNSUPPORTED_SCOPE'
+    }
+    return mappedBankId === ownership.bankId ? 'ok' : 'OWNERSHIP_MISMATCH'
+  }
+
   private async listCandidatesInternal(
     ctx: HostTrustedContext
   ): Promise<ExperienceCandidateListResult> {
@@ -805,6 +1061,7 @@ export class HindsightExperienceAcceptance {
     const items = await this.computeCandidateItems(ctx, bankId, ns)
     return {
       ok: true,
+      providerId: this.providerId,
       bankId,
       mode: ns.mode,
       targetBotId: ctx.targetBotId,
@@ -892,7 +1149,8 @@ export class HindsightExperienceAcceptance {
       deciderId: ctx.caller.id,
       mode,
       decidedAt: now,
-      promotion: desired === 'accepted' ? 'pending' : 'not_applicable'
+      promotion: desired === 'accepted' ? 'pending' : 'not_applicable',
+      ownership: { ...candidate.ownership }
     }
     mutableNs.decisions[documentId] = persisted
     await this.writeStore(store)
@@ -922,8 +1180,17 @@ export class HindsightExperienceAcceptance {
     const mode = ns.mode
     this.authorizeReviewer(ctx, mode)
     this.assertHostModeMatches(ctx, mode)
-    const items = await this.computeCandidateItems(ctx, bankId, ns)
+    const scanned = await this.scanBankDocuments(ctx, bankId)
+    const items = this.buildCandidateItems(ctx, scanned, ns)
     const candidateById = new Map(items.map((item) => [item.documentId, item]))
+    const allDocs = new Map<string, { doc: HindsightDocumentListItem; bankId: string }>()
+    for (const { bankId: listingBankId, docs } of scanned) {
+      for (const doc of docs) {
+        if (typeof doc.id === 'string' && doc.id !== '') {
+          allDocs.set(`${listingBankId}\u0000${doc.id}`, { doc, bankId: listingBankId })
+        }
+      }
+    }
     const mutableNs = this.namespaceFor(store, key, true)
     const acceptedDocumentIds = Object.entries(mutableNs.decisions)
       .filter(([, entry]) => entry.decision === 'accepted')
@@ -954,7 +1221,28 @@ export class HindsightExperienceAcceptance {
         continue
       }
       const candidate = candidateById.get(documentId)
+      const ownership = persisted.ownership
+      const ownershipError = this.checkPersistedOwnership(ownership, ctx, bankId)
+      if (ownershipError !== 'ok') {
+        await failItem(persisted, documentId, ownershipError, candidate?.writeStatus)
+        continue
+      }
+      const located = allDocs.get(`${ownership.bankId}\u0000${documentId}`)
       if (persisted.promotion === 'promoted') {
+        if (!located) {
+          await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND', candidate?.writeStatus)
+          continue
+        }
+        const permanent = parsePermanentOwnership(
+          ctx,
+          this.providerId,
+          located.bankId,
+          located.doc.tags ?? []
+        )
+        if (!permanent || !permanentOwnershipMatches(permanent, ownership)) {
+          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate?.writeStatus)
+          continue
+        }
         results.push({
           documentId,
           decision: 'accepted',
@@ -964,35 +1252,55 @@ export class HindsightExperienceAcceptance {
         continue
       }
       if (!candidate) {
-        await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND')
+        if (!located) {
+          await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND')
+          continue
+        }
+        const permanent = parsePermanentOwnership(
+          ctx,
+          this.providerId,
+          located.bankId,
+          located.doc.tags ?? []
+        )
+        if (!permanent || !permanentOwnershipMatches(permanent, ownership)) {
+          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH')
+          continue
+        }
+        const locatedTags = located.doc.tags ?? []
+        const tempTagsStillPresent =
+          locatedTags.includes(EXPERIENCE_WIP_TAG) ||
+          locatedTags.includes(experienceRunTag(ownership.runId)) ||
+          (ownership.worktreeId !== undefined &&
+            locatedTags.includes(experienceWorktreeTag(ownership.worktreeId)))
+        if (tempTagsStillPresent) {
+          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH')
+          continue
+        }
+        // The tag patch already removed temporary tags before the plugin
+        // persisted its promotion state; recover as promoted without
+        // re-patching and without touching any other bank/document.
+        persisted.promotion = 'promoted'
+        delete persisted.promotionError
+        persisted.promotedAt = persisted.promotedAt ?? new Date().toISOString()
+        await this.writeStore(store)
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'promoted',
+          writeStatus: isWriteComplete(located.doc) ? 'complete' : 'pending'
+        })
         continue
       }
-      if (candidate.ownership.scope === 'private') {
+      if (!ownershipEquals(candidate.ownership, ownership)) {
+        await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
+        continue
+      }
+      if (ownership.scope === 'private') {
         if (ctx.permissions.botPrivate !== 'rw') {
           await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
           continue
         }
       } else {
-        const expectedProjectKey = ctx.projectKey
-        if (
-          expectedProjectKey === undefined ||
-          candidate.ownership.projectKey !== expectedProjectKey
-        ) {
-          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
-          continue
-        }
-        const mappedBankId = this.resolveProjectScopeBankId?.({
-          targetBotId: ctx.targetBotId,
-          projectKey: expectedProjectKey
-        })
-        if (!mappedBankId) {
-          await failItem(persisted, documentId, 'UNSUPPORTED_SCOPE', candidate.writeStatus)
-          continue
-        }
-        if (mappedBankId !== candidate.bankId) {
-          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
-          continue
-        }
         if (ctx.permissions.botProject !== 'rw') {
           await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
           continue
@@ -1006,30 +1314,21 @@ export class HindsightExperienceAcceptance {
         await this.client.updateDocumentTags(candidate.bankId, documentId, {
           removeTags: promotionRemovalTags(ctx)
         })
-        persisted.promotion = 'promoted'
-        delete persisted.promotionError
-        persisted.promotedAt = new Date().toISOString()
-        await this.writeStore(store)
-        results.push({
-          documentId,
-          decision: 'accepted',
-          promotion: 'promoted',
-          writeStatus: candidate.writeStatus
-        })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        persisted.promotion = 'failed'
-        persisted.promotionError = message
-        delete persisted.promotedAt
-        await this.writeStore(store)
-        results.push({
-          documentId,
-          decision: 'accepted',
-          promotion: 'failed',
-          promotionError: message,
-          writeStatus: candidate.writeStatus
-        })
+        await failItem(persisted, documentId, message, candidate.writeStatus)
+        continue
       }
+      persisted.promotion = 'promoted'
+      delete persisted.promotionError
+      persisted.promotedAt = new Date().toISOString()
+      await this.writeStore(store)
+      results.push({
+        documentId,
+        decision: 'accepted',
+        promotion: 'promoted',
+        writeStatus: candidate.writeStatus
+      })
     }
     const hasFailures = results.some((result) => result.promotion === 'failed')
     return {
