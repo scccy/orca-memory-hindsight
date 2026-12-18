@@ -12,6 +12,7 @@ import {
   type HostTrustedContextAdapter
 } from './host-trusted-context.js'
 import type { HindsightDocumentListItem } from './hindsight-types.js'
+import { botMemoryBankId } from './bank-scope.js'
 
 export const EXPERIENCE_ACCEPTANCE_STORAGE_KEY = 'hindsight.experienceAcceptance.v1'
 export const EXPERIENCE_WIP_TAG = 'wip'
@@ -33,8 +34,18 @@ export type ExperiencePromotionState = (typeof EXPERIENCE_PROMOTION_STATES)[numb
 
 export type ExperienceOwnershipContext = Pick<
   HostTrustedContext,
-  'targetBotId' | 'projectKey' | 'worktreeId' | 'runId' | 'dispatchId'
->
+  'targetBotId' | 'runId' | 'dispatchId'
+> & {
+  projectKey?: string
+  worktreeId?: string
+}
+
+export type ExperienceScope = 'private' | 'project'
+
+export type ExperienceTagContext = ExperienceOwnershipContext & {
+  bankId?: string
+  scope?: ExperienceScope
+}
 
 export function experienceRunTag(runId: string): string {
   return `run:${runId}`
@@ -48,22 +59,37 @@ export function experienceWorktreeTag(worktreeId: string): string {
   return `worktree:${worktreeId}`
 }
 
-export function buildExperienceTags(ctx: ExperienceOwnershipContext): string[] {
+/**
+ * Central retain-side ownership tag builder for S08 experiences.
+ *
+ * Ownership tags fix the original Bot, Bank, scope, project/worktree (only
+ * when present at retain time), run and dispatch. Missing project/worktree is
+ * represented by omitting those tags; callers must never backfill them from
+ * the current directory or context.
+ */
+export function buildExperienceTags(ctx: ExperienceTagContext): string[] {
+  const scope: ExperienceScope = ctx.scope ?? 'private'
+  if (scope === 'project' && (ctx.projectKey === undefined || ctx.projectKey === '')) {
+    throw new Error('Project-scope experience tags require projectKey')
+  }
+  const bankId = ctx.bankId ?? botMemoryBankId(ctx.targetBotId)
   return [
-    'scope:private',
-    `project:${ctx.projectKey}`,
-    EXPERIENCE_WIP_TAG,
+    scope === 'private' ? 'scope:private' : `scope:project:${ctx.projectKey}`,
+    `bot:${ctx.targetBotId}`,
+    `bank:${bankId}`,
+    ...(ctx.projectKey !== undefined ? [`project:${ctx.projectKey}`] : []),
+    ...(ctx.worktreeId !== undefined ? [experienceWorktreeTag(ctx.worktreeId)] : []),
     experienceRunTag(ctx.runId),
     experienceDispatchTag(ctx.dispatchId),
-    experienceWorktreeTag(ctx.worktreeId)
+    EXPERIENCE_WIP_TAG
   ]
 }
 
 export function experienceDocumentId(
-  ctx: Pick<HostTrustedContext, 'targetBotId' | 'projectKey' | 'worktreeId' | 'runId' | 'dispatchId'>,
+  ctx: ExperienceOwnershipContext,
   experienceId: string
 ): string {
-  return `experience::${ctx.targetBotId}::${ctx.projectKey}::${ctx.worktreeId}::${ctx.runId}::${ctx.dispatchId}::${experienceId}`
+  return `experience::${ctx.targetBotId}::${ctx.projectKey ?? '-'}::${ctx.worktreeId ?? '-'}::${ctx.runId}::${ctx.dispatchId}::${experienceId}`
 }
 
 export type ExperienceAcceptanceErrorCode =
@@ -92,8 +118,9 @@ export type ExperienceAcceptanceFailure = {
 export type ExperienceOwnership = {
   bankId: string
   botId: string
-  projectKey: string
-  worktreeId: string
+  scope: ExperienceScope
+  projectKey?: string
+  worktreeId?: string
   runId: string
   dispatchId: string
 }
@@ -121,8 +148,8 @@ export type ExperienceCandidateListResult = {
   bankId: string
   mode: AcceptanceMode
   targetBotId: string
-  projectKey: string
-  worktreeId: string
+  projectKey?: string
+  worktreeId?: string
   runId: string
   dispatchId: string
   items: ExperienceCandidate[]
@@ -181,6 +208,15 @@ export type HindsightExperienceAcceptanceOptions = {
   client: HindsightHttpClient
   endpoint: string
   resolveBankId: (botId: string) => string
+  /**
+   * Optional future Bot project-scope Bank mapping. Without a mapping,
+   * project-scope candidates are listed/rejected as UNSUPPORTED_SCOPE on
+   * promotion and never fall back to the private bank or shared KB.
+   */
+  resolveProjectScopeBankId?: (input: {
+    targetBotId: string
+    projectKey: string
+  }) => string | undefined
   storage?: HindsightOutboxStorage
   storageKey?: string
   adapter?: HostTrustedContextAdapter
@@ -259,7 +295,12 @@ function parseStore(raw: unknown): AcceptanceStore {
         ) {
           continue
         }
-        const deciderKind: HostCallerKind = entry.deciderKind === 'user' ? 'user' : 'bot'
+        const deciderKind: HostCallerKind =
+          entry.deciderKind === 'user'
+            ? 'user'
+            : entry.deciderKind === 'worker'
+              ? 'worker'
+              : 'bot'
         const entryMode: AcceptanceMode = entry.mode === 'human' ? 'human' : 'bot'
         const promotion =
           decision === 'rejected'
@@ -328,15 +369,89 @@ function parseRequest(raw: unknown): ExperienceAcceptanceRequest {
   }
 }
 
-function requiredCandidateTags(ctx: HostTrustedContext): string[] {
-  return [
-    EXPERIENCE_WIP_TAG,
-    'scope:private',
-    `project:${ctx.projectKey}`,
-    experienceRunTag(ctx.runId),
-    experienceDispatchTag(ctx.dispatchId),
-    experienceWorktreeTag(ctx.worktreeId)
-  ]
+function collectTagValues(tags: string[], prefix: string): string[] {
+  return tags.filter((tag) => tag.startsWith(prefix)).map((tag) => tag.slice(prefix.length))
+}
+
+function parseCandidateOwnership(
+  ctx: HostTrustedContext,
+  listingBankId: string,
+  tags: string[]
+): ExperienceOwnership | null {
+  if (!tags.includes(EXPERIENCE_WIP_TAG)) {
+    return null
+  }
+  const scopeTags = collectTagValues(tags, 'scope:')
+  if (scopeTags.length !== 1) {
+    return null
+  }
+  const scopeValue = scopeTags[0]
+  if (scopeValue === undefined) {
+    return null
+  }
+  let scope: ExperienceScope
+  let scopeProjectKey: string | undefined
+  if (scopeValue === 'private') {
+    scope = 'private'
+  } else if (scopeValue.startsWith('project:')) {
+    scope = 'project'
+    scopeProjectKey = scopeValue.slice('project:'.length)
+    if (scopeProjectKey === '') {
+      return null
+    }
+  } else {
+    return null
+  }
+  const botTags = collectTagValues(tags, 'bot:')
+  if (botTags.length !== 1 || botTags[0] !== ctx.targetBotId) {
+    return null
+  }
+  const bankTags = collectTagValues(tags, 'bank:')
+  if (bankTags.length !== 1 || bankTags[0] !== listingBankId) {
+    return null
+  }
+  const runTags = collectTagValues(tags, 'run:')
+  if (runTags.length !== 1 || runTags[0] !== ctx.runId) {
+    return null
+  }
+  const dispatchTags = collectTagValues(tags, 'dispatch:')
+  if (dispatchTags.length !== 1 || dispatchTags[0] !== ctx.dispatchId) {
+    return null
+  }
+  const projectTags = collectTagValues(tags, 'project:')
+  let projectKey: string | undefined
+  if (ctx.projectKey !== undefined) {
+    if (projectTags.length !== 1 || projectTags[0] !== ctx.projectKey) {
+      return null
+    }
+    projectKey = ctx.projectKey
+  } else if (projectTags.length !== 0) {
+    return null
+  }
+  const worktreeTags = collectTagValues(tags, 'worktree:')
+  let worktreeId: string | undefined
+  if (ctx.worktreeId !== undefined) {
+    if (worktreeTags.length !== 1 || worktreeTags[0] !== ctx.worktreeId) {
+      return null
+    }
+    worktreeId = ctx.worktreeId
+  } else if (worktreeTags.length !== 0) {
+    return null
+  }
+  if (scope === 'project') {
+    if (scopeProjectKey === undefined || scopeProjectKey !== projectKey) {
+      return null
+    }
+  }
+  return {
+    bankId: listingBankId,
+    botId: ctx.targetBotId,
+    scope,
+    ...(projectKey !== undefined ? { projectKey } : {}),
+    ...(worktreeId !== undefined ? { worktreeId } : {}),
+    runId: ctx.runId,
+    dispatchId: ctx.dispatchId
+  }
 }
 
 function isWriteComplete(doc: HindsightDocumentListItem): boolean {
@@ -350,7 +465,11 @@ function isWriteComplete(doc: HindsightDocumentListItem): boolean {
 }
 
 function promotionRemovalTags(ctx: HostTrustedContext): string[] {
-  return [EXPERIENCE_WIP_TAG, experienceRunTag(ctx.runId), experienceWorktreeTag(ctx.worktreeId)]
+  return [
+    EXPERIENCE_WIP_TAG,
+    experienceRunTag(ctx.runId),
+    ...(ctx.worktreeId !== undefined ? [experienceWorktreeTag(ctx.worktreeId)] : [])
+  ]
 }
 
 export class HindsightExperienceAcceptance {
@@ -358,6 +477,7 @@ export class HindsightExperienceAcceptance {
   private readonly client: HindsightHttpClient
   private readonly endpoint: string
   private readonly resolveBankId: (botId: string) => string
+  private readonly resolveProjectScopeBankId: HindsightExperienceAcceptanceOptions['resolveProjectScopeBankId']
   private readonly storage: HindsightOutboxStorage
   private readonly adapter: HostTrustedContextAdapter
 
@@ -365,6 +485,7 @@ export class HindsightExperienceAcceptance {
     this.client = options.client
     this.endpoint = options.endpoint.replace(/\/+$/, '')
     this.resolveBankId = options.resolveBankId
+    this.resolveProjectScopeBankId = options.resolveProjectScopeBankId
     this.storage = options.storage ?? createMemoryOutboxStorage()
     this.storageKey = options.storageKey ?? EXPERIENCE_ACCEPTANCE_STORAGE_KEY
     this.adapter = options.adapter ?? createHostTrustedContextAdapter()
@@ -377,6 +498,7 @@ export class HindsightExperienceAcceptance {
   ): Promise<ExperienceAcceptanceResponse> {
     try {
       const ctx = this.adaptTrustedContext(trustedContext)
+      this.assertNotWorker(ctx)
       const parsed = parseRequest(request)
       switch (parsed.op) {
         case 'list':
@@ -481,8 +603,17 @@ export class HindsightExperienceAcceptance {
     await this.storage.set(this.storageKey, store)
   }
 
-  private namespaceKey(bankId: string, projectKey: string): string {
-    return `${this.endpoint}|${bankId}|${projectKey}`
+  private namespaceKey(bankId: string, projectKey?: string): string {
+    return `${this.endpoint}|${bankId}|${projectKey ?? ''}`
+  }
+
+  private assertNotWorker(ctx: HostTrustedContext): void {
+    if (ctx.caller.kind === 'worker') {
+      throw new ExperienceRejection(
+        'CALLER_UNAUTHORIZED',
+        'Worker callers are not allowed to use the experience acceptance flow'
+      )
+    }
   }
 
   private namespaceFor(
@@ -588,8 +719,7 @@ export class HindsightExperienceAcceptance {
   }
 
   private candidateFromDoc(
-    ctx: HostTrustedContext,
-    bankId: string,
+    ownership: ExperienceOwnership,
     doc: HindsightDocumentListItem,
     persisted: PersistedDecision | undefined
   ): ExperienceCandidate {
@@ -614,15 +744,8 @@ export class HindsightExperienceAcceptance {
     }
     return {
       documentId: doc.id,
-      bankId,
-      ownership: {
-        bankId,
-        botId: ctx.targetBotId,
-        projectKey: ctx.projectKey,
-        worktreeId: ctx.worktreeId,
-        runId: ctx.runId,
-        dispatchId: ctx.dispatchId
-      },
+      bankId: ownership.bankId,
+      ownership,
       tags: [...(doc.tags ?? [])],
       ...(doc.text_length !== undefined ? { textLength: doc.text_length } : {}),
       ...(doc.memory_unit_count !== undefined ? { memoryUnitCount: doc.memory_unit_count } : {}),
@@ -638,18 +761,35 @@ export class HindsightExperienceAcceptance {
 
   private async computeCandidateItems(
     ctx: HostTrustedContext,
-    bankId: string,
+    privateBankId: string,
     state: NamespaceState
   ): Promise<ExperienceCandidate[]> {
-    const required = requiredCandidateTags(ctx)
-    const docs = await this.listAllDocuments(bankId)
-    const items: ExperienceCandidate[] = []
-    for (const doc of docs) {
-      const tags = doc.tags ?? []
-      if (!required.every((tag) => tags.includes(tag))) {
-        continue
+    const bankIds = [privateBankId]
+    if (ctx.projectKey !== undefined && this.resolveProjectScopeBankId) {
+      const mapped = this.resolveProjectScopeBankId({
+        targetBotId: ctx.targetBotId,
+        projectKey: ctx.projectKey
+      })
+      if (mapped && !bankIds.includes(mapped)) {
+        bankIds.push(mapped)
       }
-      items.push(this.candidateFromDoc(ctx, bankId, doc, state.decisions[doc.id]))
+    }
+    const items: ExperienceCandidate[] = []
+    const seen = new Set<string>()
+    for (const listingBankId of bankIds) {
+      const docs = await this.listAllDocuments(listingBankId)
+      for (const doc of docs) {
+        const ownership = parseCandidateOwnership(ctx, listingBankId, doc.tags ?? [])
+        if (!ownership) {
+          continue
+        }
+        const key = `${listingBankId}\u0000${doc.id}`
+        if (seen.has(key)) {
+          continue
+        }
+        seen.add(key)
+        items.push(this.candidateFromDoc(ownership, doc, state.decisions[doc.id]))
+      }
     }
     items.sort((a, b) => a.documentId.localeCompare(b.documentId))
     return items
@@ -668,8 +808,8 @@ export class HindsightExperienceAcceptance {
       bankId,
       mode: ns.mode,
       targetBotId: ctx.targetBotId,
-      projectKey: ctx.projectKey,
-      worktreeId: ctx.worktreeId,
+      ...(ctx.projectKey !== undefined ? { projectKey: ctx.projectKey } : {}),
+      ...(ctx.worktreeId !== undefined ? { worktreeId: ctx.worktreeId } : {}),
       runId: ctx.runId,
       dispatchId: ctx.dispatchId,
       items
@@ -790,6 +930,24 @@ export class HindsightExperienceAcceptance {
       .map(([docId]) => docId)
       .sort((a, b) => a.localeCompare(b))
     const results: ExperiencePromotionItemResult[] = []
+    const failItem = async (
+      persisted: PersistedDecision,
+      documentId: string,
+      promotionError: string,
+      writeStatus?: ExperienceWriteStatus
+    ): Promise<void> => {
+      persisted.promotion = 'failed'
+      persisted.promotionError = promotionError
+      delete persisted.promotedAt
+      await this.writeStore(store)
+      results.push({
+        documentId,
+        decision: 'accepted',
+        promotion: 'failed',
+        promotionError,
+        ...(writeStatus !== undefined ? { writeStatus } : {})
+      })
+    }
     for (const documentId of acceptedDocumentIds) {
       const persisted = mutableNs.decisions[documentId]
       if (!persisted) {
@@ -806,34 +964,46 @@ export class HindsightExperienceAcceptance {
         continue
       }
       if (!candidate) {
-        persisted.promotion = 'failed'
-        persisted.promotionError = 'DOCUMENT_NOT_FOUND'
-        delete persisted.promotedAt
-        await this.writeStore(store)
-        results.push({
-          documentId,
-          decision: 'accepted',
-          promotion: 'failed',
-          promotionError: 'DOCUMENT_NOT_FOUND'
-        })
+        await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND')
         continue
       }
-      if (candidate.writeStatus !== 'complete') {
-        persisted.promotion = 'failed'
-        persisted.promotionError = 'WRITE_INCOMPLETE'
-        delete persisted.promotedAt
-        await this.writeStore(store)
-        results.push({
-          documentId,
-          decision: 'accepted',
-          promotion: 'failed',
-          promotionError: 'WRITE_INCOMPLETE',
-          writeStatus: candidate.writeStatus
+      if (candidate.ownership.scope === 'private') {
+        if (ctx.permissions.botPrivate !== 'rw') {
+          await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
+          continue
+        }
+      } else {
+        const expectedProjectKey = ctx.projectKey
+        if (
+          expectedProjectKey === undefined ||
+          candidate.ownership.projectKey !== expectedProjectKey
+        ) {
+          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
+          continue
+        }
+        const mappedBankId = this.resolveProjectScopeBankId?.({
+          targetBotId: ctx.targetBotId,
+          projectKey: expectedProjectKey
         })
+        if (!mappedBankId) {
+          await failItem(persisted, documentId, 'UNSUPPORTED_SCOPE', candidate.writeStatus)
+          continue
+        }
+        if (mappedBankId !== candidate.bankId) {
+          await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
+          continue
+        }
+        if (ctx.permissions.botProject !== 'rw') {
+          await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
+          continue
+        }
+      }
+      if (candidate.writeStatus !== 'complete') {
+        await failItem(persisted, documentId, 'WRITE_INCOMPLETE', candidate.writeStatus)
         continue
       }
       try {
-        await this.client.updateDocumentTags(bankId, documentId, {
+        await this.client.updateDocumentTags(candidate.bankId, documentId, {
           removeTags: promotionRemovalTags(ctx)
         })
         persisted.promotion = 'promoted'

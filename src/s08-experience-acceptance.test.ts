@@ -7,15 +7,18 @@ import {
   experienceDocumentId,
   resolveEffectiveBankId,
   type ExperienceAcceptanceFailure,
-  type HostTrustedContext,
   type HindsightOutboxStorage,
   type MemoryScopeContext
 } from './index.js'
 import { MockHindsightServer } from './__fixtures__/mock-hindsight-server.js'
 import {
   createMockHostChannel,
+  createMockHostEntry,
   createMockHostTrustedContext,
+  HOST_V1_BOT_PERMISSIONS,
+  HOST_V1_USER_PERMISSIONS,
   type MockHostChannel,
+  type MockHostV1Context,
   type MockHostTrustedContextInput
 } from './testing/mock-experience-host.js'
 
@@ -25,7 +28,9 @@ const PROJECT = 'proj-alpha'
 const WORKTREE = 'W1'
 const RUN = 'R1'
 const DISPATCH = 'D1'
-const REVIEWER_USER = { kind: 'user' as const, id: 'user-reviewer' }
+const REVIEWER_USER = { kind: 'user' as const, id: 'user-accept' }
+const USER_ACCEPT = { kind: 'user' as const, id: 'user-accept' }
+const WORKER_CALLER = { kind: 'worker' as const, id: 'worker-codex-d1' }
 const AC24_TOPIC = 'S08-AC24-TOPIC'
 
 type AnyResult = { ok: true } | ExperienceAcceptanceFailure
@@ -79,9 +84,9 @@ describe('S08 experience acceptance (plugin side)', () => {
     return resolveEffectiveBankId(botId, {})
   }
 
-  function trusted(overrides: MockHostTrustedContextInput = {}): HostTrustedContext {
+  function trusted(overrides: MockHostTrustedContextInput = {}): MockHostV1Context {
     return createMockHostTrustedContext({
-      targetBotId: TARGET_BOT,
+      botId: TARGET_BOT,
       projectKey: PROJECT,
       worktreeId: WORKTREE,
       runId: RUN,
@@ -90,7 +95,7 @@ describe('S08 experience acceptance (plugin side)', () => {
     })
   }
 
-  function userTrusted(overrides: MockHostTrustedContextInput = {}): HostTrustedContext {
+  function userTrusted(overrides: MockHostTrustedContextInput = {}): MockHostV1Context {
     return trusted({ caller: REVIEWER_USER, ...overrides })
   }
 
@@ -104,17 +109,47 @@ describe('S08 experience acceptance (plugin side)', () => {
     })
   }
 
+  function ownershipOf(ctx: MockHostV1Context): {
+    targetBotId: string
+    projectKey?: string
+    worktreeId?: string
+    runId: string
+    dispatchId: string
+  } {
+    return {
+      targetBotId: ctx.botId,
+      ...(ctx.projectKey !== undefined ? { projectKey: ctx.projectKey } : {}),
+      ...(ctx.worktreeId !== undefined ? { worktreeId: ctx.worktreeId } : {}),
+      runId: ctx.runId ?? RUN,
+      dispatchId: ctx.dispatchId ?? DISPATCH
+    }
+  }
+
+  function docIdFor(ctx: MockHostV1Context, experienceId: string): string {
+    return experienceDocumentId(ownershipOf(ctx), experienceId)
+  }
+
   function seedExperience(
-    ctx: HostTrustedContext,
+    ctx: MockHostV1Context,
     experienceId: string,
     content: string,
-    options: { bankId?: string; pending?: boolean } = {}
+    options: {
+      bankId?: string
+      pending?: boolean
+      scope?: 'private' | 'project'
+    } = {}
   ): string {
-    const docId = experienceDocumentId(ctx, experienceId)
-    server.seedDocument(options.bankId ?? bankFor(ctx.targetBotId), {
+    const ownership = ownershipOf(ctx)
+    const docId = experienceDocumentId(ownership, experienceId)
+    const bankId = options.bankId ?? bankFor(ctx.botId)
+    server.seedDocument(bankId, {
       documentId: docId,
       content,
-      tags: buildExperienceTags(ctx),
+      tags: buildExperienceTags({
+        ...ownership,
+        bankId,
+        ...(options.scope ? { scope: options.scope } : {})
+      }),
       pending: options.pending
     })
     return docId
@@ -122,6 +157,16 @@ describe('S08 experience acceptance (plugin side)', () => {
 
   function docTags(documentId: string, botId = TARGET_BOT, pending = false): string[] | undefined {
     const bank = server.banks.get(bankFor(botId))
+    const list = pending ? bank?.pendingMemories : bank?.memories
+    return list?.find((m) => m.documentId === documentId)?.tags
+  }
+
+  function docTagsInBank(
+    bankId: string,
+    documentId: string,
+    pending = false
+  ): string[] | undefined {
+    const bank = server.banks.get(bankId)
     const list = pending ? bank?.pendingMemories : bank?.memories
     return list?.find((m) => m.documentId === documentId)?.tags
   }
@@ -209,7 +254,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       'S08-AC21-MARKER-W2 其他工作树'
     )
     const otherBot = seedExperience(
-      trusted({ targetBotId: OTHER_BOT }),
+      trusted({ botId: OTHER_BOT }),
       'other-bank',
       'S08-AC21-MARKER-OTHER-BANK 其他Bank'
     )
@@ -271,7 +316,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       expect(switched.mode).toBe('human')
       expect(requireOk(await host.getMode(userTrusted())).mode).toBe('human')
 
-      const humanList = requireOk(await host.list(userTrusted({ reviewMode: 'human' })))
+      const humanList = requireOk(await host.list(userTrusted()))
       expect(humanList.mode).toBe('human')
       expect(humanList.items).toEqual(botList.items)
 
@@ -362,17 +407,17 @@ describe('S08 experience acceptance (plugin side)', () => {
       const switched = requireOk(await host.setMode(userTrusted(), 'human'))
       expect(switched.mode).toBe('human')
 
-      const humanList = requireOk(await host.list(userTrusted({ reviewMode: 'human' })))
+      const humanList = requireOk(await host.list(userTrusted()))
       expect(humanList.items).toEqual(defaultList.items)
 
       const botAccept = requireFailure(
-        await host.decide(trusted({ reviewMode: 'human' }), jia, 'accept')
+        await host.decide(trusted(), jia, 'accept')
       )
       expect(botAccept.code).toBe('DECIDER_UNAUTHORIZED')
 
       const forgedBotAccept = requireFailure(
         await host.call(
-          trusted({ reviewMode: 'human' }),
+          trusted(),
           {
             op: 'decide',
             documentId: jia,
@@ -387,23 +432,23 @@ describe('S08 experience acceptance (plugin side)', () => {
       )
       expect(forgedBotAccept.code).toBe('DECIDER_UNAUTHORIZED')
 
-      const unchanged = requireOk(await host.list(userTrusted({ reviewMode: 'human' })))
+      const unchanged = requireOk(await host.list(userTrusted()))
       expect(unchanged.items.find((item) => item.documentId === jia)?.decision).toBe('unselected')
       expect(patchRequests()).toHaveLength(0)
 
       const userAccepted = requireOk(
-        await host.decide(userTrusted({ reviewMode: 'human' }), jia, 'accept')
+        await host.decide(userTrusted(), jia, 'accept')
       )
       expect(userAccepted.item.decider).toEqual(REVIEWER_USER)
       expect(userAccepted.item.decision).toBe('accepted')
-      requireOk(await host.decide(userTrusted({ reviewMode: 'human' }), yi, 'reject'))
+      requireOk(await host.decide(userTrusted(), yi, 'reject'))
 
       const userOldAttempt = requireFailure(
-        await host.decide(userTrusted({ reviewMode: 'human' }), oldRun, 'accept')
+        await host.decide(userTrusted(), oldRun, 'accept')
       )
       expect(userOldAttempt.code).toBe('OWNERSHIP_MISMATCH')
 
-      const botPromote = requireFailure(await host.promote(trusted({ reviewMode: 'human' })))
+      const botPromote = requireFailure(await host.promote(trusted()))
       expect(botPromote.code).toBe('DECIDER_UNAUTHORIZED')
       expect(patchRequests()).toHaveLength(0)
 
@@ -417,7 +462,7 @@ describe('S08 experience acceptance (plugin side)', () => {
         sorted([jia, yi, bing])
       )
 
-      const promoted = requireOk(await host.promote(userTrusted({ reviewMode: 'human' })))
+      const promoted = requireOk(await host.promote(userTrusted()))
       expect(promoted.allAcceptedPromoted).toBe(true)
       expect(promoted.items).toEqual([
         { documentId: jia, decision: 'accepted', promotion: 'promoted', writeStatus: 'complete' }
@@ -430,7 +475,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       const restartedHost = createMockHostChannel(restarted.experienceAcceptance)
       expect(requireOk(await restartedHost.getMode(userTrusted())).mode).toBe('human')
       const restartedList = requireOk(
-        await restartedHost.list(userTrusted({ reviewMode: 'human' }))
+        await restartedHost.list(userTrusted())
       )
       const restartedById = new Map(restartedList.items.map((item) => [item.documentId, item]))
       expect(restartedById.get(yi)?.decision).toBe('rejected')
@@ -439,7 +484,7 @@ describe('S08 experience acceptance (plugin side)', () => {
 
       const patchCount = patchRequests().length
       const repeated = requireOk(
-        await restartedHost.promote(userTrusted({ reviewMode: 'human' }))
+        await restartedHost.promote(userTrusted())
       )
       expect(repeated.allAcceptedPromoted).toBe(true)
       expect(patchRequests()).toHaveLength(patchCount)
@@ -480,7 +525,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       const readOnly = requireFailure(
         await host.decide(
           trusted({ permissions: { botPrivate: 'ro', botProject: 'ro' } }),
-          experienceDocumentId(trusted(), 'jia'),
+          docIdFor(trusted(), 'jia'),
           'accept'
         )
       )
@@ -516,6 +561,244 @@ describe('S08 experience acceptance (plugin side)', () => {
       expect(adapted.caller).toEqual({ kind: 'user', id: 'user-7' })
       expect(adapted.targetBotId).toBe(TARGET_BOT)
       expect(adapted.reviewMode).toBe('human')
+    })
+
+    it('S08-AC21 host v1: worker callers, missing caller, and missing dispatch fields are rejected for acceptance; human decider is caller.kind/id not actorId', async () => {
+      const jia = seedExperience(trusted(), 'jia', 'S08-AC21-HOST-V1-JIA 待验收甲')
+      const yi = seedExperience(trusted(), 'yi', 'S08-AC21-HOST-V1-YI 待验收乙')
+
+      const { caller: _caller, ...withoutCaller } = trusted()
+      const missingCaller = requireFailure(await host.call(withoutCaller, { op: 'list' }))
+      expect(missingCaller.code).toBe('INVALID_HOST_CONTEXT')
+
+      const { runId: _runId, dispatchId: _dispatchId, ...withoutDispatch } = trusted()
+      const missingDispatch = requireFailure(await host.call(withoutDispatch, { op: 'list' }))
+      expect(missingDispatch.code).toBe('INVALID_HOST_CONTEXT')
+
+      const worker = trusted({ caller: WORKER_CALLER })
+      for (const request of [
+        { op: 'list' },
+        { op: 'getMode' },
+        { op: 'setMode', mode: 'human' },
+        { op: 'decide', documentId: jia, decision: 'accept' },
+        { op: 'promote' }
+      ]) {
+        const workerFailure = requireFailure(await host.call(worker, request))
+        expect(workerFailure.code).toBe('CALLER_UNAUTHORIZED')
+      }
+      expect(requireOk(await host.getMode(trusted())).mode).toBe('bot')
+      expect(patchRequests()).toHaveLength(0)
+      const untouched = requireOk(await host.list(trusted()))
+      expect(untouched.items.map((item) => item.decision)).toEqual(['unselected', 'unselected'])
+
+      // Default bot mode decides by caller kind/id, not by actorId.
+      const botWithLegacyActor = trusted({ actorId: 'legacy-actor' })
+      const botDecision = requireOk(await host.decide(botWithLegacyActor, jia, 'accept'))
+      expect(botDecision.item.decider).toEqual({ kind: 'bot', id: TARGET_BOT })
+
+      // Human mode: only caller.kind=user decides; actorId and request/header
+      // identity fields never override the trusted caller.
+      const userWithLegacyActor = trusted({
+        caller: USER_ACCEPT,
+        actorId: 'legacy-actor'
+      })
+      expect(requireOk(await host.setMode(userWithLegacyActor, 'human')).mode).toBe('human')
+
+      const botSpoof = trusted({
+        caller: { kind: 'bot', id: TARGET_BOT },
+        actorId: USER_ACCEPT.id
+      })
+      const botProxy = requireFailure(
+        await host.call(
+          botSpoof,
+          {
+            op: 'decide',
+            documentId: yi,
+            decision: 'accept',
+            caller: USER_ACCEPT,
+            actorId: 'legacy-actor',
+            mode: 'human'
+          },
+          {
+            headers: {
+              'x-orca-memory-caller-kind': 'user',
+              'x-orca-memory-caller-id': USER_ACCEPT.id,
+              'x-orca-memory-review-mode': 'human'
+            }
+          }
+        )
+      )
+      expect(botProxy.code).toBe('DECIDER_UNAUTHORIZED')
+      const afterSpoof = requireOk(await host.list(trusted()))
+      expect(afterSpoof.items.find((item) => item.documentId === yi)?.decision).toBe('unselected')
+
+      const userDecision = requireOk(
+        await host.decide(trusted({ caller: USER_ACCEPT, actorId: 'legacy-actor' }), yi, 'accept')
+      )
+      expect(userDecision.item.decider).toEqual({ kind: 'user', id: USER_ACCEPT.id })
+      expect(userDecision.item.decision).toBe('accepted')
+    })
+
+    it('S08-AC21 host v1: optional project/worktree ownership is fixed at retain time and never backfilled from current context', async () => {
+      const noTree = trusted({
+        projectKey: null,
+        worktreeId: null,
+        caller: { kind: 'bot', id: TARGET_BOT }
+      })
+      const noTreeDoc = seedExperience(noTree, 'no-tree', 'S08-AC21-NO-TREE 无树经历')
+      const treeDoc = seedExperience(trusted(), 'tree', 'S08-AC21-TREE 有树经历')
+      const noTreeTags = docTags(noTreeDoc) ?? []
+
+      expect(noTreeTags).toEqual(
+        expect.arrayContaining([
+          'wip',
+          'scope:private',
+          `bot:${TARGET_BOT}`,
+          `bank:${bankFor(TARGET_BOT)}`,
+          'run:R1',
+          'dispatch:D1'
+        ])
+      )
+      expect(noTreeTags.some((tag) => tag.startsWith('project:'))).toBe(false)
+      expect(noTreeTags.some((tag) => tag.startsWith('worktree:'))).toBe(false)
+
+      const noTreeList = requireOk(await host.list(noTree))
+      expect(noTreeList.items.map((item) => item.documentId)).toEqual([noTreeDoc])
+      expect(requireOk(await host.list(trusted())).items.map((item) => item.documentId)).toEqual([
+        treeDoc
+      ])
+
+      const treeCtxSelectingNoTree = requireFailure(
+        await host.decide(trusted(), noTreeDoc, 'accept')
+      )
+      expect(treeCtxSelectingNoTree.code).toBe('OWNERSHIP_MISMATCH')
+      const noTreeSelectingTree = requireFailure(await host.decide(noTree, treeDoc, 'accept'))
+      expect(noTreeSelectingTree.code).toBe('OWNERSHIP_MISMATCH')
+      expect(patchRequests()).toHaveLength(0)
+      expect(docTags(noTreeDoc) ?? []).toContain('wip')
+      expect(docTags(treeDoc) ?? []).toContain('wip')
+    })
+
+    it('S08-AC21 mock host entry rejects unauthorized callers before the plugin and forwards only trusted v1 business args', async () => {
+      const jia = seedExperience(trusted(), 'jia', 'S08-AC21-ENTRY-JIA 待验收甲')
+      seedExperience(
+        trusted({ runId: 'R0', dispatchId: 'D0' }),
+        'old',
+        'S08-AC21-ENTRY-OLD 旧运行'
+      )
+      const entry = createMockHostEntry(provider.experienceAcceptance)
+      const botInput = {
+        targetDispatchId: DISPATCH,
+        caller: { kind: 'bot' as const, id: TARGET_BOT },
+        permissions: HOST_V1_BOT_PERMISSIONS
+      }
+
+      expect(entry.resolve({ ...botInput, caller: WORKER_CALLER })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'worker_caller',
+        status: 403
+      })
+      expect(entry.resolve({ ...botInput, caller: null })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'invalid_caller',
+        status: 403
+      })
+      expect(
+        entry.resolve({ ...botInput, caller: { kind: 'bot', id: OTHER_BOT } })
+      ).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'caller_not_allowed',
+        status: 403
+      })
+      expect(entry.resolve({ ...botInput, targetDispatchId: 'D404' })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'invalid_dispatch',
+        status: 404
+      })
+      expect(entry.resolve({ ...botInput, credential: 'expired' })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'invalid_credential',
+        status: 401
+      })
+      expect(entry.resolve({ ...botInput, credential: 'revoked' })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'revoked',
+        status: 404
+      })
+      expect(entry.resolve({ ...botInput, credential: 'impersonated' })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'impersonation',
+        status: 403
+      })
+      expect(entry.resolve({ ...botInput, authorizedProjectKeys: ['proj-other'] })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'project_not_authorized',
+        status: 403
+      })
+      expect(entry.resolve({ ...botInput, botAccessRevoked: true })).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN',
+        reason: 'caller_not_allowed',
+        status: 403
+      })
+
+      const rejectedInvoke = await entry.invoke(
+        { ...botInput, caller: WORKER_CALLER },
+        { op: 'decide', documentId: jia, decision: 'accept' }
+      )
+      expect(rejectedInvoke.entry.ok).toBe(false)
+      expect(rejectedInvoke.result).toBeUndefined()
+      expect(entry.forwardedCalls).toBe(0)
+
+      const userResolved = entry.resolve({
+        targetDispatchId: DISPATCH,
+        caller: USER_ACCEPT,
+        permissions: HOST_V1_USER_PERMISSIONS,
+        botAccessRevoked: true,
+        session: { sessionId: 'user-accept-home', actorId: 'legacy-actor', sessionRole: 'bot-chat' }
+      })
+      expect(userResolved.ok).toBe(true)
+      if (userResolved.ok) {
+        expect(userResolved.ctx.botId).toBe(TARGET_BOT)
+        expect(userResolved.ctx.runId).toBe(RUN)
+        expect(userResolved.ctx.dispatchId).toBe(DISPATCH)
+        expect(userResolved.ctx.caller).toEqual(USER_ACCEPT)
+        expect(userResolved.ctx.actorId).toBe('legacy-actor')
+        expect(userResolved.tools).toContain('experience.list')
+      }
+
+      const forwarded = await entry.invoke(
+        botInput,
+        {
+          op: 'list',
+          caller: USER_ACCEPT,
+          targetDispatchId: 'D3',
+          targetBotId: OTHER_BOT
+        },
+        {
+          headers: {
+            'x-orca-memory-caller-kind': 'user',
+            'x-orca-memory-caller-id': USER_ACCEPT.id,
+            'x-orca-memory-dispatch-id': 'D3'
+          }
+        }
+      )
+      expect(forwarded.entry.ok).toBe(true)
+      expect(entry.forwardedCalls).toBe(1)
+      const listResult = forwarded.result as {
+        ok: boolean
+        items?: { documentId: string }[]
+      }
+      expect(listResult.ok).toBe(true)
+      expect(listResult.items?.map((item) => item.documentId)).toEqual([jia])
     })
   })
 
@@ -876,6 +1159,189 @@ describe('S08 experience acceptance (plugin side)', () => {
       const repeated = requireOk(await host.promote(trusted()))
       expect(repeated.allAcceptedPromoted).toBe(true)
       expect(patchRequests()).toHaveLength(patchCount)
+    })
+
+    it('S08-AC24 host v1 permissions: private promotion requires botPrivate=rw; botProject=rw cannot substitute; project scope requires mapping and botProject=rw', async () => {
+      // Private-bank promotion succeeds with botPrivate=rw even when
+      // botProject=none.
+      const jia = seedExperience(trusted(), 'perm-jia', 'S08-AC24-PERM-JIA 私有可写')
+      const privateOnly = trusted({
+        permissions: {
+          botPrivate: 'rw',
+          botProject: 'none',
+          projectShared: 'none',
+          sessionScratch: 'none'
+        }
+      })
+      expect(requireOk(await host.decide(privateOnly, jia, 'accept')).item.decision).toBe(
+        'accepted'
+      )
+      const promotedPrivate = requireOk(await host.promote(privateOnly))
+      expect(promotedPrivate.hasFailures).toBe(false)
+      expect(promotedPrivate.items).toEqual([
+        {
+          documentId: jia,
+          decision: 'accepted',
+          promotion: 'promoted',
+          writeStatus: 'complete'
+        }
+      ])
+      expect(docTags(jia) ?? []).not.toContain('wip')
+      expect(patchRequests()).toHaveLength(1)
+
+      // Private-bank promotion must NOT accept botProject=rw in place of
+      // botPrivate=rw.
+      const yi = seedExperience(trusted(), 'perm-yi', 'S08-AC24-PERM-YI 项目可写私有不可写')
+      const projectOnly = trusted({
+        permissions: {
+          botPrivate: 'none',
+          botProject: 'rw',
+          projectShared: 'ro',
+          sessionScratch: 'none'
+        }
+      })
+      expect(requireOk(await host.decide(projectOnly, yi, 'accept')).item.decision).toBe(
+        'accepted'
+      )
+      const denied = requireOk(await host.promote(projectOnly))
+      expect(denied.hasFailures).toBe(true)
+      expect(denied.allAcceptedPromoted).toBe(false)
+      const deniedById = new Map(denied.items.map((item) => [item.documentId, item]))
+      expect(deniedById.get(jia)?.promotion).toBe('promoted')
+      expect(deniedById.get(yi)).toMatchObject({
+        documentId: yi,
+        decision: 'accepted',
+        promotion: 'failed',
+        promotionError: 'PERMISSION_DENIED',
+        writeStatus: 'complete'
+      })
+      expect(patchRequests()).toHaveLength(1)
+      expect(docTags(yi) ?? []).toEqual(expect.arrayContaining(['wip', 'run:R1', 'worktree:W1']))
+      const deniedList = requireOk(await host.list(projectOnly))
+      expect(deniedList.items[0]).toMatchObject({
+        documentId: yi,
+        decision: 'accepted',
+        promotion: 'failed',
+        promotionError: 'PERMISSION_DENIED'
+      })
+      const restored = trusted({
+        permissions: {
+          botPrivate: 'rw',
+          botProject: 'none',
+          projectShared: 'none',
+          sessionScratch: 'none'
+        }
+      })
+      const retried = requireOk(await host.promote(restored))
+      expect(retried.hasFailures).toBe(false)
+      const retriedById = new Map(retried.items.map((item) => [item.documentId, item]))
+      expect(retriedById.get(yi)).toEqual({
+        documentId: yi,
+        decision: 'accepted',
+        promotion: 'promoted',
+        writeStatus: 'complete'
+      })
+      expect(retriedById.get(jia)?.promotion).toBe('promoted')
+      expect(patchRequests()).toHaveLength(2)
+
+      // Project-scope candidate in a private bank without a configured
+      // project-scope bank mapping is rejected, never promoted into private
+      // bank/KB.
+      const unmappedProject = seedExperience(
+        trusted(),
+        'perm-project-unmapped',
+        'S08-AC24-PERM-PROJECT-UNMAPPED 项目范围未映射',
+        { scope: 'project' }
+      )
+      const kbBefore = knowledgeSnapshot()
+      expect(requireOk(await host.decide(trusted(), unmappedProject, 'accept')).item.decision).toBe(
+        'accepted'
+      )
+      const unmappedResult = requireOk(await host.promote(trusted()))
+      expect(unmappedResult.hasFailures).toBe(true)
+      const unmappedById = new Map(
+        unmappedResult.items.map((item) => [item.documentId, item])
+      )
+      expect(unmappedById.get(unmappedProject)).toMatchObject({
+        documentId: unmappedProject,
+        decision: 'accepted',
+        promotion: 'failed',
+        promotionError: 'UNSUPPORTED_SCOPE'
+      })
+      expect(patchRequests()).toHaveLength(2)
+      expect(docTags(unmappedProject) ?? []).toEqual(
+        expect.arrayContaining([
+          'wip',
+          `scope:project:${PROJECT}`,
+          `project:${PROJECT}`
+        ])
+      )
+      expect(knowledgeSnapshot()).toBe(kbBefore)
+      expect(knowledgeBankRequests()).toBe(0)
+
+      // When a project-scope bank mapping is provided, promotion writes to the
+      // mapped project bank only with botProject=rw and the matching project.
+      const projectBank = `${bankFor(TARGET_BOT)}::project::${PROJECT}`
+      const mappedStorage = createMemoryOutboxStorage()
+      const mappedProvider = new HindsightMemoryProvider({
+        adminConfig: { endpoint },
+        acceptanceStorage: mappedStorage,
+        resolveProjectScopeBankId: ({ targetBotId, projectKey }) =>
+          targetBotId === TARGET_BOT && projectKey === PROJECT ? projectBank : undefined
+      })
+      const mappedHost = createMockHostChannel(mappedProvider.experienceAcceptance)
+      const mappedDoc = seedExperience(
+        trusted(),
+        'perm-project-mapped',
+        'S08-AC24-PERM-PROJECT-MAPPED 项目范围映射',
+        { bankId: projectBank, scope: 'project' }
+      )
+      const mappedPrivateOnly = trusted({
+        permissions: {
+          botPrivate: 'rw',
+          botProject: 'none',
+          projectShared: 'none',
+          sessionScratch: 'none'
+        }
+      })
+      expect(
+        requireOk(await mappedHost.decide(mappedPrivateOnly, mappedDoc, 'accept')).item.decision
+      ).toBe('accepted')
+      const mappedDenied = requireOk(await mappedHost.promote(mappedPrivateOnly))
+      expect(mappedDenied.hasFailures).toBe(true)
+      expect(mappedDenied.items[0]).toMatchObject({
+        documentId: mappedDoc,
+        decision: 'accepted',
+        promotion: 'failed',
+        promotionError: 'PERMISSION_DENIED'
+      })
+      expect(patchRequests()).toHaveLength(2)
+      expect(docTagsInBank(projectBank, mappedDoc) ?? []).toContain('wip')
+      const mappedProjectOnly = trusted({
+        permissions: {
+          botPrivate: 'none',
+          botProject: 'rw',
+          projectShared: 'none',
+          sessionScratch: 'none'
+        }
+      })
+      const mappedPromoted = requireOk(await mappedHost.promote(mappedProjectOnly))
+      expect(mappedPromoted.hasFailures).toBe(false)
+      expect(mappedPromoted.items).toEqual([
+        {
+          documentId: mappedDoc,
+          decision: 'accepted',
+          promotion: 'promoted',
+          writeStatus: 'complete'
+        }
+      ])
+      const patches = patchRequests()
+      expect(patches).toHaveLength(3)
+      expect(patches[2]?.path).toContain(projectBank)
+      expect(patches[2]?.body).toEqual({ remove_tags: ['wip', 'run:R1', 'worktree:W1'] })
+      expect(docTagsInBank(projectBank, mappedDoc) ?? []).not.toContain('wip')
+      expect(knowledgeSnapshot()).toBe(kbBefore)
+      expect(knowledgeBankRequests()).toBe(0)
     })
   })
 })

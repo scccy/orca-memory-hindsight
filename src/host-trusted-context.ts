@@ -7,18 +7,19 @@ import {
 /**
  * Draft assumptions for S08 host/plugin handoff.
  *
- * The Orca host has not finalized these field names yet, so the plugin keeps
- * the boundary configurable through HostTrustedContextFieldMap. The host MUST
- * pass this context over its trusted channel (for example, as a dedicated
- * argument), never as caller-supplied request parameters or HTTP headers.
- * Callers may only supply operation-specific values such as documentId or
- * accept/reject; identity, ownership scope, permissions and review mode are
+ * The Orca host wiring draft v1 uses a flat trusted context (botId = target
+ * dispatch main Bot, caller {kind,id}, four-scope permissions, optional
+ * project/worktree/run/dispatch). Those names are a replaceable preset: the
+ * plugin keeps the boundary configurable through HostTrustedContextFieldMap
+ * and never treats caller-supplied request parameters or HTTP headers as
+ * identity. Callers may only supply operation-specific values such as
+ * documentId or accept/reject; identity, ownership scope and permissions are
  * always read from this trusted context and the plugin's persisted switch.
  */
 export const ACCEPTANCE_MODES = ['bot', 'human'] as const
 export type AcceptanceMode = (typeof ACCEPTANCE_MODES)[number]
 
-export const HOST_CALLER_KINDS = ['user', 'bot'] as const
+export const HOST_CALLER_KINDS = ['worker', 'bot', 'user'] as const
 export type HostCallerKind = (typeof HOST_CALLER_KINDS)[number]
 
 export type HostCaller = {
@@ -30,8 +31,9 @@ export type HostTrustedContext = {
   caller: HostCaller
   /** Dispatch-main Bot / target Bot whose bank and worktree are under review. */
   targetBotId: string
-  projectKey: string
-  worktreeId: string
+  /** Present only when the original retain fixed a project/worktree ownership. */
+  projectKey?: string
+  worktreeId?: string
   runId: string
   dispatchId: string
   /** Current effective permissions resolved by the trusted host. */
@@ -57,7 +59,7 @@ export const DRAFT_HOST_CONTEXT_FIELD_NAMES: HostTrustedContextFieldMap = {
   caller: 'caller',
   callerKind: 'kind',
   callerId: 'id',
-  targetBotId: 'targetBotId',
+  targetBotId: 'botId',
   projectKey: 'projectKey',
   worktreeId: 'worktreeId',
   runId: 'runId',
@@ -66,12 +68,16 @@ export const DRAFT_HOST_CONTEXT_FIELD_NAMES: HostTrustedContextFieldMap = {
   reviewMode: 'reviewMode'
 }
 
+/** Host wiring draft v1 flat field names. Replaceable through the adapter. */
+export const HOST_V1_FIELD_NAMES: HostTrustedContextFieldMap = DRAFT_HOST_CONTEXT_FIELD_NAMES
+
 export const HOST_TRUSTED_CONTEXT_ASSUMPTIONS = [
   'Host passes trusted context separately from the request body and HTTP headers.',
-  'Field names are draft defaults and renewable through HostTrustedContextFieldMap.',
-  'caller is nested under the caller field with kind/id; permissions uses the existing MemoryScopePermissions keys.',
-  'Unprovided or empty worktreeId/runId/dispatchId/projectKey/targetBotId is rejected; the plugin never guesses them.',
-  'reviewMode is optional on the host context; the plugin-maintained switch is authoritative for review authorization.'
+  'Host wiring draft v1 is a flat context: botId, caller{kind,id}, four-scope permissions, optional worktreeId/runId/dispatchId; names remain replaceable through HostTrustedContextFieldMap.',
+  'caller.kind is worker, bot or user; worker callers are rejected by the plugin for every acceptance operation (defense in depth behind the host entry).',
+  'Acceptance operations require non-empty caller, botId, runId and dispatchId (and caller id); missing legacy/non-dispatch contexts are rejected without affecting ordinary recall/sync.',
+  'projectKey and worktreeId are optional; when absent, candidates must carry no corresponding project/worktree ownership tag. The plugin never backfills them from the current directory or context.',
+  'reviewMode is not sent by host v1; the plugin-maintained persisted switch is authoritative. If a trusted context carries reviewMode it is only a consistency hint and a mismatch returns MODE_MISMATCH.'
 ] as const
 
 const NonEmptyStringSchema = z.string().trim().min(1)
@@ -84,8 +90,8 @@ export const HostCallerSchema = z.object({
 export const HostTrustedContextSchema = z.object({
   caller: HostCallerSchema,
   targetBotId: NonEmptyStringSchema,
-  projectKey: NonEmptyStringSchema,
-  worktreeId: NonEmptyStringSchema,
+  projectKey: NonEmptyStringSchema.optional(),
+  worktreeId: NonEmptyStringSchema.optional(),
   runId: NonEmptyStringSchema,
   dispatchId: NonEmptyStringSchema,
   permissions: MemoryScopePermissionsSchema,
@@ -137,11 +143,13 @@ export function createHostTrustedContextAdapter(
           }
         : undefined
       const rawReviewMode = readField(input, merged, 'reviewMode')
+      const rawProjectKey = readField(input, merged, 'projectKey')
+      const rawWorktreeId = readField(input, merged, 'worktreeId')
       const candidate: Record<string, unknown> = {
         caller,
         targetBotId: readField(input, merged, 'targetBotId'),
-        projectKey: readField(input, merged, 'projectKey'),
-        worktreeId: readField(input, merged, 'worktreeId'),
+        ...(rawProjectKey === undefined ? {} : { projectKey: rawProjectKey }),
+        ...(rawWorktreeId === undefined ? {} : { worktreeId: rawWorktreeId }),
         runId: readField(input, merged, 'runId'),
         dispatchId: readField(input, merged, 'dispatchId'),
         permissions: readField(input, merged, 'permissions'),
@@ -160,6 +168,12 @@ export function createHostTrustedContextAdapter(
 }
 
 const defaultAdapter = createHostTrustedContextAdapter()
+
+export function createHostV1ContextAdapter(
+  fieldNames: Partial<HostTrustedContextFieldMap> = {}
+): HostTrustedContextAdapter {
+  return createHostTrustedContextAdapter({ ...HOST_V1_FIELD_NAMES, ...fieldNames })
+}
 
 export function adaptHostTrustedContext(
   input: unknown,

@@ -67,6 +67,7 @@ export type HindsightProviderOptions = {
   outboxStorage?: HindsightOutboxStorage
   outboxFilePath?: string
   acceptanceStorage?: HindsightOutboxStorage
+  resolveProjectScopeBankId?: (input: { targetBotId: string; projectKey: string }) => string | undefined
 }
 
 export class HindsightMemoryProvider implements MemoryProvider {
@@ -119,6 +120,9 @@ export class HindsightMemoryProvider implements MemoryProvider {
       client: this.client,
       endpoint: options.adminConfig.endpoint,
       resolveBankId: (botId) => this.effectiveBankId(botId),
+      ...(options.resolveProjectScopeBankId
+        ? { resolveProjectScopeBankId: options.resolveProjectScopeBankId }
+        : {}),
       storage: acceptanceStorage
     })
   }
