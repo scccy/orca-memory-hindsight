@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { HindsightExperienceAcceptance } from './experience-acceptance.js'
+import type { MemorySessionMcpToolOperation } from './contracts/memory-providers/memory-provider-schemas.js'
 import {
   createHostV1ContextAdapter,
   HostTrustedContextError,
@@ -18,13 +19,38 @@ export const EXPERIENCE_MCP_TOOL_NAMES = [
 
 export type ExperienceMcpToolName = (typeof EXPERIENCE_MCP_TOOL_NAMES)[number]
 
-export const DEFAULT_RELAY_AUTH_HEADER = 'x-orca-memory-relay-token'
-export const DEFAULT_RELAY_AUTH_SCHEME = 'raw'
+export const DEFAULT_RELAY_AUTH_HEADER = 'authorization'
+export const DEFAULT_RELAY_AUTH_SCHEME = 'bearer'
 export const DEFAULT_SCOPE_HEADER = 'x-orca-memory-scope'
-export const DEFAULT_MIRROR_SCOPE_HEADER = 'x-orca-memory-scope-mirror'
+export const DEFAULT_MIRROR_SCOPE_HEADERS = {
+  worktreeId: 'x-orca-memory-worktree-id',
+  runId: 'x-orca-memory-run-id',
+  dispatchId: 'x-orca-memory-dispatch-id',
+  callerKind: 'x-orca-memory-caller-kind',
+  callerId: 'x-orca-memory-caller-id'
+} as const
+export type MirrorScopeHeaderName = keyof typeof DEFAULT_MIRROR_SCOPE_HEADERS
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18'
 export const DEFAULT_RELAY_MCP_PATH = '/mcp/experience'
 export const DEFAULT_RELAY_MCP_HOST = '127.0.0.1'
+
+export const EXPERIENCE_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
+  { name: 'experience.list', access: 'read', scope: 'botPrivate' },
+  { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
+  { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
+  { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
+  { name: 'experience.setMode', access: 'write', scope: 'botPrivate' }
+]
+
+export const DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
+  { name: 'hindsight.recall', access: 'read', scope: 'botPrivate' },
+  { name: 'hindsight.retain', access: 'write', scope: 'botPrivate' }
+]
+
+export const DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
+  ...EXPERIENCE_MCP_TOOL_OPERATIONS,
+  ...DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS
+]
 
 export type MCP_PROTOCOL_VERSIONS_INTERNAL = readonly [
   '2024-11-05',
@@ -69,7 +95,7 @@ export type RelayAuthOptions = {
 
 export type ScopeHeaderOptions = {
   headerName?: string
-  mirrorHeaderName?: string
+  mirrorHeaderNames?: Partial<Record<MirrorScopeHeaderName, string>>
   mirrorPolicy?: MirrorScopePolicy
   decodeMainHeader?: boolean
 }
@@ -85,6 +111,8 @@ export type ExperienceMcpRelayOptions = {
   scopeAdapter?: HostTrustedContextAdapter
   upstreamMcp?: UpstreamMcpOptions | false
   fetchImpl?: typeof fetch
+  toolOperations?: MemorySessionMcpToolOperation[]
+  allowUserUpstreamProxyTools?: boolean
 }
 
 export type ExperienceMcpHttpServerOptions = ExperienceMcpRelayOptions & {
@@ -191,7 +219,7 @@ const ACCEPTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'experience.setMode',
     description:
-      'Switch the plugin-maintained review mode; bot mode is switched by the dispatch-main Bot, human mode is switched back by the user.',
+      'Switch the plugin-maintained review mode; only an authenticated user with write and independent configuration permission may switch it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -404,6 +432,7 @@ function buildAcceptanceRequest(
 
 export class ExperienceMcpHttpServer {
   readonly options: ExperienceMcpHttpServerOptions
+  private readonly toolOperations: MemorySessionMcpToolOperation[]
 
   private server: Server | null = null
   private baseUrl = ''
@@ -417,10 +446,17 @@ export class ExperienceMcpHttpServer {
     this.options = options
     this.scopeAdapter = options.scopeAdapter ?? createHostV1ContextAdapter()
     this.mcpPath = normalizePath(options.path)
+    this.toolOperations = (options.toolOperations ?? DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).map(
+      (operation) => ({ ...operation })
+    )
   }
 
   get url(): string {
     return this.baseUrl
+  }
+
+  getToolOperations(): MemorySessionMcpToolOperation[] {
+    return this.toolOperations.map((operation) => ({ ...operation }))
   }
 
   get relayHeaderName(): string {
@@ -777,28 +813,27 @@ export class ExperienceMcpHttpServer {
     }
 
     const rawScope = scopeResult.raw
-    const tools: McpToolDefinition[] = [...ACCEPTANCE_TOOLS]
+    const tools: McpToolDefinition[] = []
 
     if (rawScope) {
-      const adapted = this.tryAdaptScope(rawScope)
-      if (adapted) {
-        // Validate the trusted scope at the relay entry without forwarding a
-        // business call or touching Hindsight.
-        const precheck = this.precheckAcceptanceCaller(adapted, 'experience.getMode')
-        if (precheck) {
-          this.sendJson(
-            res,
-            200,
-            rpcErrorBody(id, -32602, 'Trusted scope is not authorized for acceptance tools', {
-              code: precheck.code
-            })
-          )
-          return
+      for (const definition of ACCEPTANCE_TOOLS) {
+        if (!this.toolOperations.some((operation) => operation.name === definition.name)) {
+          continue
+        }
+        const access = await this.options.acceptance.checkToolAccess(rawScope, definition.name)
+        if (access.ok) {
+          tools.push(definition)
         }
       }
       const upstreamTools = await this.fetchUpstreamTools(rawScope)
       for (const tool of upstreamTools) {
         if (typeof tool.name !== 'string' || ACCEPTANCE_TOOL_SET.has(tool.name)) {
+          continue
+        }
+        if (!this.toolOperations.some((operation) => operation.name === tool.name)) {
+          continue
+        }
+        if (this.upstreamToolAccessError(rawScope, tool.name)) {
           continue
         }
         if (!tools.some((existing) => existing.name === tool.name)) {
@@ -882,6 +917,13 @@ export class ExperienceMcpHttpServer {
       await this.handleAcceptanceToolCall(req, auth, name as ExperienceMcpToolName, args, id, res)
       return
     }
+    if (name.startsWith('experience.')) {
+      this.sendToolFailure(res, id, {
+        code: 'UNSUPPORTED_OPERATION',
+        message: `Unknown experience acceptance tool: ${name}`
+      })
+      return
+    }
     await this.handleUpstreamToolCall(req, auth, name, params, id, res)
   }
 
@@ -909,6 +951,13 @@ export class ExperienceMcpHttpServer {
       })
       return
     }
+    if (!auth.static && auth.credential && !this.rawBindingMatches(auth.credential, rawScope)) {
+      this.sendToolFailure(res, id, {
+        code: 'INVALID_HOST_CONTEXT',
+        message: 'Host relay credential is not bound to this trusted scope session/bot/dispatch/run'
+      })
+      return
+    }
     const adapted = this.tryAdaptScope(rawScope)
     if (!adapted) {
       this.sendToolFailure(res, id, {
@@ -923,16 +972,9 @@ export class ExperienceMcpHttpServer {
       this.sendToolFailure(res, id, { code: 'INVALID_REQUEST', message: built.message })
       return
     }
-    if (!auth.static && auth.credential && !this.bindingMatches(auth.credential, adapted, rawScope)) {
-      this.sendToolFailure(res, id, {
-        code: 'INVALID_HOST_CONTEXT',
-        message: 'Host relay credential is not bound to this trusted scope session/dispatch/run'
-      })
-      return
-    }
-    const precheck = this.precheckAcceptanceCaller(adapted, name)
-    if (precheck) {
-      this.sendToolFailure(res, id, precheck)
+    const access = await this.options.acceptance.checkToolAccess(rawScope, name)
+    if (!access.ok) {
+      this.sendToolFailure(res, id, access.error)
       return
     }
 
@@ -940,74 +982,32 @@ export class ExperienceMcpHttpServer {
     this.sendToolResult(res, id, response)
   }
 
-  private precheckAcceptanceCaller(
-    ctx: HostTrustedContext,
-    toolName: ExperienceMcpToolName
-  ): PluginFailure | null {
-    if (ctx.caller.kind === 'worker') {
-      return {
-        code: 'CALLER_UNAUTHORIZED',
-        message: 'Worker callers are not allowed to use the experience acceptance flow'
-      }
-    }
-    const isRead = toolName === 'experience.list' || toolName === 'experience.getMode'
-    if (isRead) {
-      if (!hasBankReadPermission(ctx)) {
-        return {
-          code: 'PERMISSION_DENIED',
-          message: 'Current effective permissions do not include the Bot memory bank'
-        }
-      }
-      if (ctx.caller.kind === 'bot' && ctx.caller.id !== ctx.targetBotId) {
-        return {
-          code: 'CALLER_UNAUTHORIZED',
-          message: 'Only the dispatch-main Bot or a user reviewer may access this dispatch review'
-        }
-      }
-      return null
-    }
-    if (!hasBankWritePermission(ctx)) {
-      return {
-        code: 'PERMISSION_DENIED',
-        message: 'Current effective permissions do not allow reviewing Bot memory bank experiences'
-      }
-    }
-    if (ctx.caller.kind === 'bot' && ctx.caller.id !== ctx.targetBotId) {
-      return toolName === 'experience.setMode'
-        ? {
-            code: 'MODE_SWITCH_UNAUTHORIZED',
-            message: 'In Bot review mode only the dispatch-main Bot may switch the review mode'
-          }
-        : {
-            code: 'DECIDER_UNAUTHORIZED',
-            message: 'In Bot review mode only the dispatch-main Bot may decide or promote'
-          }
-    }
-    return null
-  }
-
-  private bindingMatches(
+  private rawBindingMatches(
     credential: StoredCredential,
-    adapted: HostTrustedContext,
     rawScope: JsonRecord
   ): boolean {
-    if (this.options.relayAuth?.bindSessionId === true) {
+    const fieldNames = this.scopeAdapter.fieldNames
+    if (this.options.relayAuth?.bindSessionId !== false) {
       const rawSessionId = rawScope.sessionId
       if (typeof rawSessionId !== 'string' || rawSessionId !== credential.sessionId) {
         return false
       }
     }
-    if (this.options.relayAuth?.bindDispatchId === true) {
+    if (this.options.relayAuth?.bindDispatchId !== false) {
+      const rawBotId = this.extractBotId(rawScope)
       if (
         credential.boundDispatchId !== undefined &&
-        adapted.dispatchId !== credential.boundDispatchId
+        rawScope[fieldNames.dispatchId] !== credential.boundDispatchId
       ) {
         return false
       }
-      if (credential.boundRunId !== undefined && adapted.runId !== credential.boundRunId) {
+      if (
+        credential.boundRunId !== undefined &&
+        rawScope[fieldNames.runId] !== credential.boundRunId
+      ) {
         return false
       }
-      if (credential.boundBotId !== undefined && adapted.targetBotId !== credential.boundBotId) {
+      if (credential.boundBotId !== undefined && rawBotId !== credential.boundBotId) {
         return false
       }
     }
@@ -1038,6 +1038,13 @@ export class ExperienceMcpHttpServer {
       })
       return
     }
+    if (!auth.static && auth.credential && !this.rawBindingMatches(auth.credential, rawScope)) {
+      this.sendToolFailure(res, id, {
+        code: 'INVALID_HOST_CONTEXT',
+        message: 'Host relay credential is not bound to this trusted scope session/bot/dispatch/run'
+      })
+      return
+    }
     const botId = this.extractBotId(rawScope)
     if (!botId) {
       this.sendToolFailure(res, id, {
@@ -1046,22 +1053,9 @@ export class ExperienceMcpHttpServer {
       })
       return
     }
-    const adapted = this.tryAdaptScope(rawScope)
-    if (
-      adapted &&
-      !auth.static &&
-      auth.credential &&
-      !this.bindingMatches(auth.credential, adapted, rawScope)
-    ) {
-      this.sendToolFailure(res, id, {
-        code: 'INVALID_HOST_CONTEXT',
-        message: 'Host relay credential is not bound to this trusted scope session/dispatch/run'
-      })
-      return
-    }
-    const precheck = this.precheckUpstreamCaller(rawScope, name)
-    if (precheck) {
-      this.sendToolFailure(res, id, precheck)
+    const accessError = this.upstreamToolAccessError(rawScope, name)
+    if (accessError) {
+      this.sendToolFailure(res, id, accessError)
       return
     }
     const upstream = this.options.upstreamMcp
@@ -1145,16 +1139,32 @@ export class ExperienceMcpHttpServer {
   }
 
   /**
-   * Defense-in-depth authorization for ordinary Hindsight MCP proxy tools.
-   * Legacy scopes without caller/permissions remain usable; when the trusted
-   * scope carries them, unauthorized bots, revoked users and write attempts
-   * with read-only permissions are rejected before any upstream request.
+   * Authorization for ordinary Hindsight MCP proxy tools.
+   *
+   * Legacy scopes without caller/permissions remain usable for the original
+   * compatibility path. When caller/permissions are present they are checked
+   * item by item; unauthenticated user callers and non-main Bots are rejected
+   * so a single-dispatch acceptance grant cannot open the generic old tools.
    */
-  private precheckUpstreamCaller(rawScope: JsonRecord, name: string): PluginFailure | null {
+  private upstreamToolAccessError(rawScope: JsonRecord, name: string): PluginFailure | null {
+    const operation = this.toolOperations.find((entry) => entry.name === name)
+    if (!operation) {
+      return {
+        code: 'UNSUPPORTED_OPERATION',
+        message: `Tool is not in the relay toolOperations whitelist: ${name}`
+      }
+    }
     const fieldNames = this.scopeAdapter.fieldNames
     const botId = this.extractBotId(rawScope)
+    if (!botId) {
+      return {
+        code: 'INVALID_HOST_CONTEXT',
+        message: 'Trusted host scope does not identify the target Bot'
+      }
+    }
     const rawCaller = rawScope[fieldNames.caller]
-    if (rawCaller !== undefined) {
+    let hasCaller = false
+    if (rawCaller !== undefined && rawCaller !== null) {
       if (!isRecord(rawCaller)) {
         return {
           code: 'INVALID_HOST_CONTEXT',
@@ -1175,43 +1185,59 @@ export class ExperienceMcpHttpServer {
           message: 'Trusted host scope caller kind must be worker, bot or user'
         }
       }
+      hasCaller = true
       if (callerKind === 'bot' && callerId !== botId) {
         return {
           code: 'CALLER_UNAUTHORIZED',
           message: 'Only the dispatch-main Bot may use this relay scope'
         }
       }
+      if (callerKind === 'user' && this.options.allowUserUpstreamProxyTools !== true) {
+        return {
+          code: 'CALLER_UNAUTHORIZED',
+          message:
+            'Authenticated user callers may only use listed acceptance operations, not generic upstream tools'
+        }
+      }
     }
     const rawPermissions = rawScope[fieldNames.permissions]
+    let hasRead = true
+    let hasWrite = true
     if (rawPermissions === undefined) {
-      return null
-    }
-    if (!isRecord(rawPermissions)) {
-      return {
-        code: 'INVALID_HOST_CONTEXT',
-        message: 'Trusted host scope permissions must be an object'
+      if (hasCaller) {
+        return {
+          code: 'INVALID_HOST_CONTEXT',
+          message: 'Trusted host scope permissions are required when a caller is present'
+        }
       }
-    }
-    const botPrivate = rawPermissions.botPrivate
-    const botProject = rawPermissions.botProject
-    if (
-      !isPermissionValue(botPrivate) ||
-      !isPermissionValue(botProject)
-    ) {
-      return {
-        code: 'INVALID_HOST_CONTEXT',
-        message: 'Trusted host scope permissions must include botPrivate and botProject values'
+    } else {
+      if (!isRecord(rawPermissions)) {
+        return {
+          code: 'INVALID_HOST_CONTEXT',
+          message: 'Trusted host scope permissions must be an object'
+        }
       }
+      const botPrivate = rawPermissions.botPrivate
+      const botProject = rawPermissions.botProject
+      if (
+        !isPermissionValue(botPrivate) ||
+        !isPermissionValue(botProject)
+      ) {
+        return {
+          code: 'INVALID_HOST_CONTEXT',
+          message: 'Trusted host scope permissions must include botPrivate and botProject values'
+        }
+      }
+      hasRead = botPrivate !== 'none' || botProject !== 'none'
+      hasWrite = botPrivate === 'rw' || botProject === 'rw'
     }
-    const hasRead = botPrivate !== 'none' || botProject !== 'none'
-    if (!hasRead) {
+    if (operation.access === 'read' && !hasRead) {
       return {
         code: 'PERMISSION_DENIED',
         message: 'Current effective permissions do not include the Bot memory bank'
       }
     }
-    const hasWrite = botPrivate === 'rw' || botProject === 'rw'
-    if (!hasWrite && !isLikelyReadToolName(name)) {
+    if (operation.access === 'write' && !hasWrite) {
       return {
         code: 'PERMISSION_DENIED',
         message: 'Current effective permissions do not allow writing through the relay entry'
@@ -1222,15 +1248,27 @@ export class ExperienceMcpHttpServer {
 
   private parseScopeHeaders(req: IncomingMessage): ScopeParseResult {
     const headerName = this.options.scopeHeaders?.headerName ?? DEFAULT_SCOPE_HEADER
-    const mirrorName = this.options.scopeHeaders?.mirrorHeaderName ?? DEFAULT_MIRROR_SCOPE_HEADER
     const policy = this.options.scopeHeaders?.mirrorPolicy ?? 'if-present'
-    const decodeMain = this.options.scopeHeaders?.decodeMainHeader !== false
+    const decodeMain = this.options.scopeHeaders?.decodeMainHeader === true
+    const mirrorHeaderNames: Record<MirrorScopeHeaderName, string> = {
+      ...DEFAULT_MIRROR_SCOPE_HEADERS,
+      ...(this.options.scopeHeaders?.mirrorHeaderNames ?? {})
+    }
+    const mirrorEntries = (Object.keys(mirrorHeaderNames) as MirrorScopeHeaderName[])
+      .map((key) => ({
+        key,
+        headerName: mirrorHeaderNames[key],
+        value: firstHeader(req, mirrorHeaderNames[key])
+      }))
+      .filter(
+        (entry): entry is { key: MirrorScopeHeaderName; headerName: string; value: string } =>
+          entry.value !== undefined && entry.value.trim() !== ''
+      )
 
     const mainValue = firstHeader(req, headerName)
-    const mirrorValue = firstHeader(req, mirrorName)
 
     if (mainValue === undefined || mainValue.trim() === '') {
-      if (policy === 'require') {
+      if (policy === 'require' || (policy !== 'ignore' && mirrorEntries.length > 0)) {
         return {
           ok: false,
           code: 'INVALID_HOST_CONTEXT',
@@ -1250,29 +1288,53 @@ export class ExperienceMcpHttpServer {
     if (policy === 'ignore') {
       return { ok: true, raw }
     }
-    if (mirrorValue === undefined || mirrorValue.trim() === '') {
+    if (mirrorEntries.length === 0) {
       if (policy === 'require') {
         return {
           ok: false,
           code: 'INVALID_HOST_CONTEXT',
-          message: `Missing mirror scope header '${mirrorName}'`
+          message: 'Missing mirror scope headers'
         }
       }
       return { ok: true, raw }
     }
-    const mirrorRaw = parseJsonRecord(mirrorValue, true)
-    if (!mirrorRaw) {
-      return {
-        ok: false,
-        code: 'INVALID_HOST_CONTEXT',
-        message: `Mirror scope header '${mirrorName}' is not a valid JSON object`
+    const fieldNames = this.scopeAdapter.fieldNames
+    const rawCaller = raw[fieldNames.caller]
+    for (const entry of mirrorEntries) {
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(entry.value)
+      } catch {
+        return {
+          ok: false,
+          code: 'INVALID_HOST_CONTEXT',
+          message: `Mirror scope header '${entry.headerName}' cannot be decoded`
+        }
       }
-    }
-    if (stableStringify(mirrorRaw) !== stableStringify(raw)) {
-      return {
-        ok: false,
-        code: 'INVALID_HOST_CONTEXT',
-        message: `Mirror scope header '${mirrorName}' does not match the authoritative '${headerName}'`
+      let expected: unknown
+      switch (entry.key) {
+        case 'worktreeId':
+          expected = raw[fieldNames.worktreeId]
+          break
+        case 'runId':
+          expected = raw[fieldNames.runId]
+          break
+        case 'dispatchId':
+          expected = raw[fieldNames.dispatchId]
+          break
+        case 'callerKind':
+          expected = isRecord(rawCaller) ? rawCaller[fieldNames.callerKind] : undefined
+          break
+        case 'callerId':
+          expected = isRecord(rawCaller) ? rawCaller[fieldNames.callerId] : undefined
+          break
+      }
+      if (typeof expected !== 'string' || expected !== decoded) {
+        return {
+          ok: false,
+          code: 'INVALID_HOST_CONTEXT',
+          message: `Mirror scope header '${entry.headerName}' conflicts with the authoritative '${headerName}'`
+        }
       }
     }
     return { ok: true, raw }

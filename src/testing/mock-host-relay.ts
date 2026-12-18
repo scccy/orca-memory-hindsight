@@ -3,10 +3,21 @@ import type { MemoryScopeContext, MemorySessionMcpConfig } from '../memory-provi
 import type { MockHostV1Context } from './mock-experience-host.js'
 
 export const MOCK_RELAY_SCOPE_HEADER = 'x-orca-memory-scope'
-export const MOCK_RELAY_MIRROR_SCOPE_HEADER = 'x-orca-memory-scope-mirror'
+export const MOCK_MIRROR_HEADERS = {
+  worktreeId: 'x-orca-memory-worktree-id',
+  runId: 'x-orca-memory-run-id',
+  dispatchId: 'x-orca-memory-dispatch-id',
+  callerKind: 'x-orca-memory-caller-kind',
+  callerId: 'x-orca-memory-caller-id'
+} as const
 
 export type MockRelayAuthOverride = 'valid' | 'omit' | 'wrong' | 'forged'
-export type MockRelayMirrorMode = 'match' | 'omit' | 'mismatch' | 'raw'
+export type MockRelayMirrorMode =
+  | 'match'
+  | 'omit'
+  | 'mismatch'
+  | 'raw'
+  | 'decode-error'
 export type MockRelayScopeOverride = MockHostV1Context | null | string
 
 export type MockRelayRequestOptions = {
@@ -22,6 +33,29 @@ export type MockMcpResponse = {
   headers: Headers
   text: string
   json: unknown
+}
+
+export type MockHostRelayGrant = {
+  /** Host-side per-dispatch authorization: only these tools may be forwarded. */
+  allowedTools: string[]
+  /** Optional binding of the host relay grant to one original dispatch. */
+  dispatch?: {
+    botId: string
+    runId?: string
+    dispatchId: string
+  }
+  /** Optional binding of the host relay grant to one authenticated principal. */
+  principal?: {
+    kind: string
+    id: string
+  }
+}
+
+export type MockRelayRejection = {
+  status: number
+  code: 'FORBIDDEN'
+  reason: string
+  message: string
 }
 
 export function mockHostV1ToMemoryScopeContext(scope: MockHostV1Context): MemoryScopeContext {
@@ -42,22 +76,80 @@ export function mockHostV1ToMemoryScopeContext(scope: MockHostV1Context): Memory
   }
 }
 
-function mirrorScope(scope: MockHostV1Context, mode: MockRelayMirrorMode): string | undefined {
+function mirrorEntries(scope: MockHostV1Context): [string, string][] {
+  const entries: [string, string][] = []
+  if (scope.worktreeId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.worktreeId, scope.worktreeId])
+  }
+  if (scope.runId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.runId, scope.runId])
+  }
+  if (scope.dispatchId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.dispatchId, scope.dispatchId])
+  }
+  if (scope.caller !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.callerKind, scope.caller.kind])
+    entries.push([MOCK_MIRROR_HEADERS.callerId, scope.caller.id])
+  }
+  return entries
+}
+
+function mirrorHeaders(
+  scope: MockHostV1Context,
+  mode: MockRelayMirrorMode
+): Record<string, string> {
+  const entries = mirrorEntries(scope)
   switch (mode) {
     case 'omit':
-      return undefined
-    case 'raw':
-      return JSON.stringify(scope)
-    case 'mismatch':
-      return encodeURIComponent(
-        JSON.stringify({
-          ...scope,
-          caller: scope.caller ? { ...scope.caller, id: `${scope.caller.id}-mirror-mismatch` } : undefined
-        })
-      )
+      return {}
+    case 'raw': {
+      const headers: Record<string, string> = {}
+      for (const [name, value] of entries) {
+        headers[name] = value
+      }
+      return headers
+    }
+    case 'mismatch': {
+      const headers: Record<string, string> = {}
+      entries.forEach(([name, value], index) => {
+        headers[name] = encodeURIComponent(index === 0 ? `${value}-mirror-mismatch` : value)
+      })
+      if (entries.length === 0) {
+        headers[MOCK_MIRROR_HEADERS.callerId] = encodeURIComponent('mirror-mismatch')
+      }
+      return headers
+    }
+    case 'decode-error': {
+      const targetName = entries[0]?.[0] ?? MOCK_MIRROR_HEADERS.callerId
+      return { [targetName]: '%E0%A4%A' }
+    }
     case 'match':
-    default:
-      return encodeURIComponent(JSON.stringify(scope))
+    default: {
+      const headers: Record<string, string> = {}
+      for (const [name, value] of entries) {
+        headers[name] = encodeURIComponent(value)
+      }
+      return headers
+    }
+  }
+}
+
+function hostRejectionResponse(rejection: MockRelayRejection): MockMcpResponse {
+  return {
+    status: rejection.status,
+    headers: new Headers(),
+    text: JSON.stringify({
+      ok: false,
+      code: rejection.code,
+      reason: rejection.reason,
+      message: rejection.message
+    }),
+    json: {
+      ok: false,
+      code: rejection.code,
+      reason: rejection.reason,
+      message: rejection.message
+    }
   }
 }
 
@@ -73,13 +165,21 @@ function mirrorScope(scope: MockHostV1Context, mode: MockRelayMirrorMode): strin
 export class MockHostRelay {
   readonly config: MemorySessionMcpConfig
   readonly scope: MockHostV1Context
+  readonly grant?: MockHostRelayGrant
+  forwardedCount = 0
+  rejectedRequests: MockRelayRejection[] = []
 
-  constructor(config: MemorySessionMcpConfig, scope: MockHostV1Context) {
+  constructor(
+    config: MemorySessionMcpConfig,
+    scope: MockHostV1Context,
+    grant?: MockHostRelayGrant
+  ) {
     if (!config.url) {
       throw new Error('MockHostRelay requires an HTTP MCP config URL')
     }
     this.config = config
     this.scope = scope
+    this.grant = grant
   }
 
   get url(): string {
@@ -91,6 +191,55 @@ export class MockHostRelay {
     params: Record<string, unknown> | undefined,
     options: MockRelayRequestOptions = {}
   ): Promise<MockMcpResponse> {
+    const scopeOverride = options.scope === undefined ? this.scope : options.scope
+    if (this.grant && method === 'tools/call') {
+      const requestedScope =
+        scopeOverride !== null && typeof scopeOverride !== 'string' ? scopeOverride : this.scope
+      if (typeof params?.name !== 'string' || !this.grant.allowedTools.includes(params.name)) {
+        const rejection: MockRelayRejection = {
+          status: 403,
+          code: 'FORBIDDEN',
+          reason: 'tool_not_authorized',
+          message: `Host single-dispatch grant does not allow tool '${String(params?.name)}'`
+        }
+        this.rejectedRequests.push(rejection)
+        return hostRejectionResponse(rejection)
+      }
+      if (this.grant.dispatch) {
+        const dispatchMismatch =
+          requestedScope.botId !== this.grant.dispatch.botId ||
+          requestedScope.dispatchId !== this.grant.dispatch.dispatchId ||
+          (this.grant.dispatch.runId !== undefined &&
+            requestedScope.runId !== this.grant.dispatch.runId)
+        if (dispatchMismatch) {
+          const rejection: MockRelayRejection = {
+            status: 403,
+            code: 'FORBIDDEN',
+            reason: 'dispatch_not_authorized',
+            message: 'Host single-dispatch grant is bound to a different dispatch'
+          }
+          this.rejectedRequests.push(rejection)
+          return hostRejectionResponse(rejection)
+        }
+      }
+      if (this.grant.principal) {
+        const caller = requestedScope.caller
+        if (
+          !caller ||
+          caller.kind !== this.grant.principal.kind ||
+          caller.id !== this.grant.principal.id
+        ) {
+          const rejection: MockRelayRejection = {
+            status: 403,
+            code: 'FORBIDDEN',
+            reason: 'principal_not_authorized',
+            message: 'Host single-dispatch grant is bound to a different principal'
+          }
+          this.rejectedRequests.push(rejection)
+          return hostRejectionResponse(rejection)
+        }
+      }
+    }
     const id = options.id === undefined ? 1 : options.id
     const body: Record<string, unknown> = {
       jsonrpc: '2.0',
@@ -126,13 +275,14 @@ export class MockHostRelay {
       headers[MOCK_RELAY_SCOPE_HEADER] =
         typeof scopeOverride === 'string' ? scopeOverride : JSON.stringify(scopeOverride)
       if (typeof scopeOverride !== 'string') {
-        const mirror = mirrorScope(scopeOverride, options.mirror ?? 'match')
-        if (mirror !== undefined) {
-          headers[MOCK_RELAY_MIRROR_SCOPE_HEADER] = mirror
+        const mirrors = mirrorHeaders(scopeOverride, options.mirror ?? 'match')
+        for (const [name, value] of Object.entries(mirrors)) {
+          headers[name] = value
         }
       }
     }
     Object.assign(headers, options.headers ?? {})
+    this.forwardedCount += 1
     const response = await fetch(this.url, { method: 'POST', headers, body })
     const text = await response.text()
     let json: unknown
@@ -183,11 +333,12 @@ export class MockHostRelay {
 
 export async function createMockHostRelay(
   provider: HindsightMemoryProvider,
-  scope: MockHostV1Context
+  scope: MockHostV1Context,
+  grant?: MockHostRelayGrant
 ): Promise<MockHostRelay> {
   const config = await provider.getSessionMcpConfig(mockHostV1ToMemoryScopeContext(scope))
   if (!config) {
     throw new Error('Plugin did not return an MCP config for the mock host relay')
   }
-  return new MockHostRelay(config, scope)
+  return new MockHostRelay(config, scope, grant)
 }

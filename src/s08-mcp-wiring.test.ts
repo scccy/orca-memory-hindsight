@@ -5,6 +5,7 @@ import {
   DEFAULT_EXPERIENCE_PROVIDER_ID,
   buildExperienceTags,
   experienceDocumentId,
+  type ExperienceModeSwitchPolicy,
   type ExperienceOwnershipContext
 } from './experience-acceptance.js'
 import {
@@ -133,6 +134,11 @@ function rpcError(res: MockMcpResponse): { code: number; message: string; data?:
   return json.error as { code: number; message: string; data?: unknown }
 }
 
+function toolNames(res: MockMcpResponse): string[] {
+  const result = (res.json as Record<string, unknown>).result as Record<string, unknown>
+  return ((result.tools as { name: string }[] | undefined) ?? []).map((tool) => tool.name)
+}
+
 function seedExperience(
   server: MockHindsightServer,
   scope: MockHostV1Context,
@@ -211,12 +217,14 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     storage?: HindsightOutboxStorage
     botConfig?: { memoryBankId?: string; botKey?: string }
     relayMcp?: boolean | Record<string, unknown>
+    modeSwitch?: ExperienceModeSwitchPolicy
   } = {}): HindsightMemoryProvider {
     const created = new HindsightMemoryProvider({
       adminConfig: { endpoint: server.baseUrl, adminToken: ADMIN_TOKEN },
       ...(options.providerId !== undefined ? { providerId: options.providerId } : {}),
       ...(options.storage ? { acceptanceStorage: options.storage } : { acceptanceStorage: storage }),
       ...(options.botConfig ? { botConfig: options.botConfig } : {}),
+      ...(options.modeSwitch !== undefined ? { modeSwitch: options.modeSwitch } : {}),
       relayMcp: (options.relayMcp ?? RELAY_OPTIONS) as never
     })
     providers.push(created)
@@ -254,11 +262,12 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(relay.url).toContain('/mcp/experience')
     const headerNames = Object.keys(relay.config.headers ?? {})
     expect(headerNames).toEqual([DEFAULT_RELAY_AUTH_HEADER])
+    expect(DEFAULT_RELAY_AUTH_HEADER).toBe('authorization')
     const relayHeaderValue = relay.config.headers?.[DEFAULT_RELAY_AUTH_HEADER] ?? ''
-    expect(relayHeaderValue.length).toBeGreaterThan(16)
+    expect(relayHeaderValue).toMatch(/^Bearer [A-Za-z0-9_-]{32,}$/)
     expect(relayHeaderValue).not.toContain(ADMIN_TOKEN)
-    expect(relay.config.headers?.authorization).toBeUndefined()
     expect(relay.config.headers?.['x-orca-bot-key']).toBeUndefined()
+    expect(relay.config.toolOperations).toHaveLength(7)
 
     const init = await relay.initialize()
     expect(init.status).toBe(200)
@@ -275,9 +284,15 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     const result = (listed.json as Record<string, unknown>).result as Record<string, unknown>
     const tools = result.tools as { name: string; inputSchema?: Record<string, unknown> }[]
     const names = tools.map((tool) => tool.name)
-    for (const name of EXPERIENCE_MCP_TOOL_NAMES) {
+    for (const name of [
+      'experience.list',
+      'experience.decide',
+      'experience.promote',
+      'experience.getMode'
+    ]) {
       expect(names).toContain(name)
     }
+    expect(names).not.toContain('experience.setMode')
     expect(names).toEqual(expect.arrayContaining(['hindsight.recall', 'hindsight.retain']))
     for (const tool of tools.filter((t) => EXPERIENCE_MCP_TOOL_NAMES.includes(t.name as never))) {
       expect(tool.inputSchema?.type).toBe('object')
@@ -606,10 +621,11 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     beforeMcp = server.mcpRequests.length
     expect(
       errorPayload(await revokedRelay.callTool('hindsight.recall', { query: 'x' })).code
-    ).toBe('PERMISSION_DENIED')
+    ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
 
-    // Read-only user may read but cannot forward a write-style proxy tool.
+    // Authenticated user callers may only use listed acceptance operations,
+    // not generic upstream read/write proxy tools.
     const readOnlyRelay = await attachRelay(
       userTrusted({
         permissions: {
@@ -623,12 +639,12 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     beforeMcp = server.mcpRequests.length
     expect(
       errorPayload(await readOnlyRelay.callTool('hindsight.retain', { content: 'x' })).code
-    ).toBe('PERMISSION_DENIED')
+    ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
-    const readOnlyRecall = await readOnlyRelay.callTool('hindsight.recall', { query: 'x' })
-    expect(readOnlyRecall.status).toBe(200)
-    expect((readOnlyRecall.json as Record<string, unknown>).error).toBeUndefined()
-    expect(server.mcpRequests.length).toBe(beforeMcp + 1)
+    expect(
+      errorPayload(await readOnlyRelay.callTool('hindsight.recall', { query: 'x' })).code
+    ).toBe('CALLER_UNAUTHORIZED')
+    expect(server.mcpRequests.length).toBe(beforeMcp)
 
     // A Worker may still use legal Hindsight read/write tools with current
     // permissions, while its acceptance tools stay rejected.
@@ -650,20 +666,42 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(server.mcpRequests.length).toBe(beforeMcp)
   })
 
-  it('S08-MCP setMode authorization: main Bot switches to human in bot mode, only user switches back, Worker/other Bot/read-only rejected; mode cannot be bypassed', async () => {
+  it('S08-MCP setMode authorization: only an authenticated user with independent trusted configuration permission may switch modes; Bot/Worker/read-only rejected and mode cannot be bypassed', async () => {
     const jia = seedExperience(server, trusted(), 'jia', `${TOPIC} S08-MCP-JIA 甲`)
     const yi = seedExperience(server, trusted(), 'yi', `${TOPIC} S08-MCP-YI 乙`)
-    const botRelay = await attachRelay(trusted())
-    const userRelay = await attachRelay(userTrusted())
-    const workerRelay = await attachRelay(trusted({ caller: WORKER_CALLER }))
-    const otherBotRelay = await attachRelay(trusted({ caller: { kind: 'bot', id: OTHER_BOT } }))
-    const handleSpy = vi.spyOn(provider.experienceAcceptance, 'handleHostCall')
+    const switchingProvider = makeProvider({
+      modeSwitch: { allowedUserIds: [USER_ACCEPT.id] },
+      storage: createMemoryOutboxStorage()
+    })
+    const botRelay = await attachRelay(trusted(), switchingProvider)
+    const userRelay = await attachRelay(userTrusted(), switchingProvider)
+    const workerRelay = await attachRelay(trusted({ caller: WORKER_CALLER }), switchingProvider)
+    const otherBotRelay = await attachRelay(
+      trusted({ caller: { kind: 'bot', id: OTHER_BOT } }),
+      switchingProvider
+    )
+    const noConfigUserRelay = await attachRelay(userTrusted())
+    const handleSpy = vi.spyOn(switchingProvider.experienceAcceptance, 'handleHostCall')
 
     expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('bot')
     const requestsBefore = server.requests.length
 
-    // Worker and non-main Bot cannot switch mode.
+    // Without independent trusted configuration permission, even an
+    // authenticated user cannot switch modes.
+    expect(
+      errorPayload(await noConfigUserRelay.callTool('experience.setMode', { mode: 'human' })).code
+    ).toBe('MODE_SWITCH_UNAUTHORIZED')
+    expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('bot')
+
+    // Bot (even dispatch-main Bot), Worker and other Bot cannot switch modes
+    // regardless of configuration.
     let callsBefore = handleSpy.mock.calls.length
+    expect(
+      errorPayload(await botRelay.callTool('experience.setMode', { mode: 'human' })).code
+    ).toBe('MODE_SWITCH_UNAUTHORIZED')
+    expect(
+      errorPayload(await botRelay.callTool('experience.setMode', { mode: 'bot' })).code
+    ).toBe('MODE_SWITCH_UNAUTHORIZED')
     expect(
       errorPayload(await workerRelay.callTool('experience.setMode', { mode: 'human' })).code
     ).toBe('CALLER_UNAUTHORIZED')
@@ -671,23 +709,46 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       errorPayload(await otherBotRelay.callTool('experience.setMode', { mode: 'human' })).code
     ).toBe('MODE_SWITCH_UNAUTHORIZED')
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
+    expect(server.requests.length).toBe(requestsBefore)
 
-    // In bot mode only dispatch-main Bot may switch to human; user cannot.
-    expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('bot')
+    // Read-only authenticated user lacks write permission.
+    const readOnlyRelay = await attachRelay(
+      userTrusted({
+        permissions: {
+          botPrivate: 'ro',
+          botProject: 'ro',
+          projectShared: 'ro',
+          sessionScratch: 'none'
+        }
+      }),
+      switchingProvider
+    )
     expect(
-      errorPayload(await userRelay.callTool('experience.setMode', { mode: 'human' })).code
-    ).toBe('MODE_SWITCH_UNAUTHORIZED')
-    expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('bot')
+      errorPayload(await readOnlyRelay.callTool('experience.setMode', { mode: 'human' })).code
+    ).toBe('PERMISSION_DENIED')
 
-    const toHuman = okPayload(await botRelay.callTool('experience.setMode', { mode: 'human' }))
+    // The allowlisted user with write permission can switch in both directions.
+    const toHuman = okPayload(await userRelay.callTool('experience.setMode', { mode: 'human' }))
     expect(toHuman.mode).toBe('human')
-    expect(okPayload(await userRelay.callTool('experience.getMode', {})).mode).toBe('human')
+    expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('human')
+    expect(toolNames(await userRelay.listTools())).toEqual(
+      expect.arrayContaining(['experience.decide', 'experience.promote', 'experience.setMode'])
+    )
 
-    // In human mode only an authenticated user may switch back; main Bot cannot.
     callsBefore = handleSpy.mock.calls.length
     expect(
       errorPayload(await botRelay.callTool('experience.setMode', { mode: 'bot' })).code
     ).toBe('MODE_SWITCH_UNAUTHORIZED')
+    expect(
+      errorPayload(
+        await userRelay.callTool('experience.setMode', {
+          mode: 'bot',
+          caller: { kind: 'bot', id: TARGET_BOT },
+          targetBotId: OTHER_BOT
+        })
+      ).code
+    ).toBe('INVALID_REQUEST')
+    expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
     expect(
       errorPayload(await botRelay.callTool('experience.decide', { documentId: jia, decision: 'accept' })).code
     ).toBe('DECIDER_UNAUTHORIZED')
@@ -700,47 +761,21 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       )?.decision
     ).toBe('unselected')
 
+    const userAccepted = okPayload(
+      await userRelay.callTool('experience.decide', { documentId: jia, decision: 'accept' })
+    )
+    expect((userAccepted.item as { decision: string }).decision).toBe('accepted')
+
     const toBot = okPayload(await userRelay.callTool('experience.setMode', { mode: 'bot' }))
     expect(toBot.mode).toBe('bot')
     expect(
-      errorPayload(await userRelay.callTool('experience.decide', { documentId: jia, decision: 'accept' })).code
+      errorPayload(await userRelay.callTool('experience.decide', { documentId: jia, decision: 'reject' })).code
     ).toBe('DECIDER_UNAUTHORIZED')
-
-    // Main Bot can decide again after switching back to bot mode.
-    const accepted = okPayload(await botRelay.callTool('experience.decide', { documentId: jia, decision: 'accept' }))
-    expect((accepted.item as { decision: string }).decision).toBe('accepted')
-    const acceptedYi = okPayload(
-      await botRelay.callTool('experience.decide', { documentId: yi, decision: 'accept' })
-    )
-    expect((acceptedYi.item as { decision: string }).decision).toBe('accepted')
-
-    // Mode switch with extra forged fields is rejected strictly.
-    callsBefore = handleSpy.mock.calls.length
-    const extraMode = errorPayload(
-      await botRelay.callTool('experience.setMode', {
-        mode: 'human',
-        caller: USER_ACCEPT,
-        targetBotId: OTHER_BOT
-      })
-    )
-    expect(extraMode.code).toBe('INVALID_REQUEST')
-    expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
-
-    // Read-only user cannot switch mode.
-    const readOnlyRelay = await attachRelay(
-      userTrusted({
-        permissions: {
-          botPrivate: 'ro',
-          botProject: 'ro',
-          projectShared: 'ro',
-          sessionScratch: 'none'
-        }
-      })
-    )
     expect(
-      errorPayload(await readOnlyRelay.callTool('experience.setMode', { mode: 'human' })).code
-    ).toBe('PERMISSION_DENIED')
-    expect(okPayload(await botRelay.callTool('experience.getMode', {})).mode).toBe('bot')
+      (okPayload(await botRelay.callTool('experience.decide', { documentId: yi, decision: 'accept' })).item as {
+        decision: string
+      }).decision
+    ).toBe('accepted')
   })
 
   it('S08-MCP real retain ownership and authorized D1 flow: write/afterTurn -> candidate list -> decide -> partial promote -> retry -> history-less recall -> project KB unchanged', async () => {
@@ -1120,13 +1155,24 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       expect(config?.transport).toBe('http')
       expect(config?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//)
       expect(Object.keys(config?.headers ?? {})).toEqual([DEFAULT_RELAY_AUTH_HEADER])
+      expect(config?.headers?.[DEFAULT_RELAY_AUTH_HEADER]).toMatch(/^Bearer [A-Za-z0-9_-]{32,}$/)
       expect(JSON.stringify(config?.headers ?? {})).not.toContain(ADMIN_TOKEN)
 
       const relay = new MockHostRelay(config!, scope)
       const listed = await relay.listTools()
       const result = (listed.json as Record<string, unknown>).result as Record<string, unknown>
       const names = (result.tools as { name: string }[]).map((tool) => tool.name)
-      expect(names).toEqual(expect.arrayContaining([...EXPERIENCE_MCP_TOOL_NAMES]))
+      expect(names).toEqual(
+        expect.arrayContaining([
+          'experience.list',
+          'experience.decide',
+          'experience.promote',
+          'experience.getMode',
+          'hindsight.recall',
+          'hindsight.retain'
+        ])
+      )
+      expect(names).not.toContain('experience.setMode')
       expect(relay.url).toBe(config?.url)
 
       const url = config!.url!

@@ -9,7 +9,8 @@ import { BotToolRelayScopeGuard } from './bot-key-relay.js'
 import {
   DEFAULT_EXPERIENCE_PROVIDER_ID,
   EXPERIENCE_WIP_TAG,
-  HindsightExperienceAcceptance
+  HindsightExperienceAcceptance,
+  type ExperienceModeSwitchPolicy
 } from './experience-acceptance.js'
 import {
   ExperienceMcpHttpServer,
@@ -80,6 +81,7 @@ export type HindsightProviderOptions = {
   resolveProjectScopeBankId?: (input: { targetBotId: string; projectKey: string }) => string | undefined
   providerId?: string
   relayMcp?: boolean | ExperienceMcpRelayOptions
+  modeSwitch?: ExperienceModeSwitchPolicy
 }
 
 export class HindsightMemoryProvider implements MemoryProvider {
@@ -147,6 +149,7 @@ export class HindsightMemoryProvider implements MemoryProvider {
       ...(options.resolveProjectScopeBankId
         ? { resolveProjectScopeBankId: options.resolveProjectScopeBankId }
         : {}),
+      ...(options.modeSwitch !== undefined ? { modeSwitch: options.modeSwitch } : {}),
       storage: acceptanceStorage
     })
     if (this.relayMcpOptions) {
@@ -406,7 +409,8 @@ export class HindsightMemoryProvider implements MemoryProvider {
         name: 'memory-hindsight',
         transport: 'http',
         url: this.experienceMcpServer.url,
-        headers: { [credential.headerName]: credential.headerValue }
+        headers: { [credential.headerName]: credential.headerValue },
+        toolOperations: this.experienceMcpServer.getToolOperations()
       }
     }
     const { endpoint, adminToken } = resolveEndpointAndToken(

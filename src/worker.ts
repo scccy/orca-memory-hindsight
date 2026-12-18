@@ -1,7 +1,10 @@
 import { randomBytes } from 'node:crypto'
 import type { PluginWorkerOrcaApi } from './contracts/plugin-worker-api.js'
 import { BotToolRelayScopeGuard } from './bot-key-relay.js'
-import { DEFAULT_EXPERIENCE_PROVIDER_ID } from './experience-acceptance.js'
+import {
+  DEFAULT_EXPERIENCE_PROVIDER_ID,
+  type ExperienceModeSwitchPolicy
+} from './experience-acceptance.js'
 import type {
   ExperienceMcpRelayOptions,
   MirrorScopePolicy,
@@ -20,6 +23,7 @@ const RELAY_SECRET_KEY = 'relaySigningSecret'
 export type CreateProviderFromHostOptions = {
   providerId?: string
   relayMcp?: boolean | ExperienceMcpRelayOptions
+  modeSwitch?: ExperienceModeSwitchPolicy
 }
 
 let activeProvider: HindsightMemoryProvider | null = null
@@ -138,6 +142,57 @@ async function loadTrustedProviderId(
   return configured ?? DEFAULT_EXPERIENCE_PROVIDER_ID
 }
 
+function parseStringList(raw: unknown): string[] | undefined {
+  if (Array.isArray(raw)) {
+    const values = raw
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+    return values.length > 0 ? values : undefined
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return undefined
+  }
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) {
+        const values = parsed
+          .filter((entry): entry is string => typeof entry === 'string')
+          .map((entry) => entry.trim())
+          .filter(Boolean)
+        return values.length > 0 ? values : undefined
+      }
+    } catch {
+      return undefined
+    }
+  }
+  const values = trimmed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+  return values.length > 0 ? values : undefined
+}
+
+async function loadModeSwitchPolicy(
+  orca: Pick<PluginWorkerOrcaApi, 'settings'>,
+  override: ExperienceModeSwitchPolicy | undefined
+): Promise<ExperienceModeSwitchPolicy | undefined> {
+  if (override !== undefined) {
+    return override
+  }
+  const allowAllUsers = parseBoolean(await readSetting(orca, 'modeSwitchAllowAllUsers'))
+  const allowedUserIds = parseStringList(await readSetting(orca, 'modeSwitchAllowedUserIds'))
+  if (allowAllUsers === undefined && allowedUserIds === undefined) {
+    return undefined
+  }
+  return {
+    ...(allowAllUsers !== undefined ? { allowAllUsers } : {}),
+    ...(allowedUserIds !== undefined ? { allowedUserIds } : {})
+  }
+}
+
 async function loadRelayMcpOptions(
   orca: Pick<PluginWorkerOrcaApi, 'settings'>,
   override: boolean | ExperienceMcpRelayOptions | undefined
@@ -164,7 +219,6 @@ async function loadRelayMcpOptions(
   const bindSessionId = parseBoolean(await readSetting(orca, 'relayBindSessionId'))
   const bindDispatchId = parseBoolean(await readSetting(orca, 'relayBindDispatchId'))
   const scopeHeaderName = nonEmptyString(await readSetting(orca, 'relayScopeHeader'))
-  const mirrorHeaderName = nonEmptyString(await readSetting(orca, 'relayMirrorHeader'))
   const mirrorPolicyRaw = nonEmptyString(await readSetting(orca, 'relayMirrorPolicy'))
   const mirrorPolicy: MirrorScopePolicy | undefined =
     mirrorPolicyRaw === 'if-present' || mirrorPolicyRaw === 'require' || mirrorPolicyRaw === 'ignore'
@@ -181,11 +235,10 @@ async function loadRelayMcpOptions(
     ...(port !== undefined ? { port } : {}),
     ...(path ? { path } : {}),
     ...(Object.keys(relayAuth).length > 0 ? { relayAuth } : {}),
-    ...(scopeHeaderName || mirrorHeaderName || mirrorPolicy
+    ...(scopeHeaderName || mirrorPolicy
       ? {
           scopeHeaders: {
             ...(scopeHeaderName ? { headerName: scopeHeaderName } : {}),
-            ...(mirrorHeaderName ? { mirrorHeaderName } : {}),
             ...(mirrorPolicy ? { mirrorPolicy } : {})
           }
         }
@@ -199,18 +252,20 @@ export async function createProviderFromHost(
     Partial<Pick<PluginWorkerOrcaApi, 'storage'>>,
   options: CreateProviderFromHostOptions = {}
 ): Promise<HindsightMemoryProvider> {
-  const [adminConfig, botConfig, relaySecret, providerId, relayMcp] = await Promise.all([
+  const [adminConfig, botConfig, relaySecret, providerId, relayMcp, modeSwitch] = await Promise.all([
     loadAdminConfig(orca),
     loadBotConfig(orca),
     readOrCreateRelaySecret(orca),
     loadTrustedProviderId(orca, options.providerId),
-    loadRelayMcpOptions(orca, options.relayMcp)
+    loadRelayMcpOptions(orca, options.relayMcp),
+    loadModeSwitchPolicy(orca, options.modeSwitch)
   ])
   return new HindsightMemoryProvider({
     adminConfig,
     botConfig,
     providerId,
     relayMcp,
+    ...(modeSwitch !== undefined ? { modeSwitch } : {}),
     relayGuard: new BotToolRelayScopeGuard(relaySecret),
     ...(orca.storage ? { outboxStorage: orca.storage } : {})
   })

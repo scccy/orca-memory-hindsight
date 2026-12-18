@@ -217,6 +217,19 @@ export type ExperienceAcceptanceCallOptions = {
   headers?: Record<string, string>
 }
 
+/**
+ * Independent trusted plugin configuration permission for switching the
+ * review mode. It is intentionally separate from the caller's bank
+ * permissions: only an authenticated user that is also allowed by this
+ * trusted policy (and has bank write permission) may switch modes.
+ */
+export type ExperienceModeSwitchPolicy =
+  | {
+      allowedUserIds?: string[]
+      allowAllUsers?: boolean
+    }
+  | ((ctx: HostTrustedContext) => boolean)
+
 export type HindsightExperienceAcceptanceOptions = {
   client: HindsightHttpClient
   endpoint: string
@@ -239,6 +252,7 @@ export type HindsightExperienceAcceptanceOptions = {
   storage?: HindsightOutboxStorage
   storageKey?: string
   adapter?: HostTrustedContextAdapter
+  modeSwitch?: ExperienceModeSwitchPolicy
 }
 
 type PersistedDecision = {
@@ -659,6 +673,7 @@ export class HindsightExperienceAcceptance {
   private readonly resolveProjectScopeBankId: HindsightExperienceAcceptanceOptions['resolveProjectScopeBankId']
   private readonly storage: HindsightOutboxStorage
   private readonly adapter: HostTrustedContextAdapter
+  private readonly modeSwitch?: ExperienceModeSwitchPolicy
 
   constructor(options: HindsightExperienceAcceptanceOptions) {
     this.client = options.client
@@ -673,6 +688,7 @@ export class HindsightExperienceAcceptance {
     this.storage = options.storage ?? createMemoryOutboxStorage()
     this.storageKey = options.storageKey ?? EXPERIENCE_ACCEPTANCE_STORAGE_KEY
     this.adapter = options.adapter ?? createHostTrustedContextAdapter()
+    this.modeSwitch = options.modeSwitch
   }
 
   async handleHostCall(
@@ -766,6 +782,63 @@ export class HindsightExperienceAcceptance {
     return (await this.handleHostCall(trustedContext, { op: 'setMode', mode }, options)) as
       | ExperienceModeResult
       | ExperienceAcceptanceFailure
+  }
+
+  /**
+   * Check whether a trusted scope may list or call a specific tool.
+   *
+   * This reads only trusted context + plugin state; it never touches Hindsight
+   * so tools/list filtering and call-time prechecks have zero side effects.
+   */
+  async checkToolAccess(
+    trustedContext: unknown,
+    toolName: string
+  ): Promise<{ ok: true } | ExperienceAcceptanceFailure> {
+    try {
+      const ctx = this.adaptTrustedContext(trustedContext)
+      this.assertNotWorker(ctx)
+      switch (toolName) {
+        case 'experience.list':
+        case 'experience.getMode': {
+          this.authorizeReadCaller(ctx)
+          const bankId = this.resolveBankIdFor(ctx)
+          const store = await this.readStore()
+          const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
+          this.assertHostModeMatches(ctx, ns.mode)
+          return { ok: true }
+        }
+        case 'experience.decide':
+        case 'experience.promote': {
+          const bankId = this.resolveBankIdFor(ctx)
+          const store = await this.readStore()
+          const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
+          this.authorizeReviewer(ctx, ns.mode)
+          this.assertHostModeMatches(ctx, ns.mode)
+          return { ok: true }
+        }
+        case 'experience.setMode': {
+          this.assertCanSwitchMode(ctx)
+          return { ok: true }
+        }
+        default:
+          throw new ExperienceRejection(
+            'UNSUPPORTED_OPERATION',
+            `Unknown experience acceptance tool: ${toolName}`
+          )
+      }
+    } catch (error) {
+      if (error instanceof ExperienceRejection) {
+        return {
+          ok: false,
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(error.documentId !== undefined ? { documentId: error.documentId } : {})
+          }
+        }
+      }
+      throw error
+    }
   }
 
   protected adaptTrustedContext(input: unknown): HostTrustedContext {
@@ -1081,33 +1154,54 @@ export class HindsightExperienceAcceptance {
     return { ok: true, mode: ns.mode }
   }
 
-  private async setModeInternal(
-    ctx: HostTrustedContext,
-    mode: AcceptanceMode
-  ): Promise<ExperienceModeResult> {
+  private isModeSwitchAuthorized(ctx: HostTrustedContext): boolean {
+    const policy = this.modeSwitch
+    if (!policy) {
+      return false
+    }
+    if (typeof policy === 'function') {
+      try {
+        return policy(ctx) === true
+      } catch {
+        return false
+      }
+    }
+    if (policy.allowAllUsers === true) {
+      return true
+    }
+    return Array.isArray(policy.allowedUserIds) && policy.allowedUserIds.includes(ctx.caller.id)
+  }
+
+  private assertCanSwitchMode(ctx: HostTrustedContext): void {
     if (!hasBankWritePermission(ctx.permissions)) {
       throw new ExperienceRejection(
         'PERMISSION_DENIED',
         'Current effective permissions do not allow switching the experience review mode'
       )
     }
+    if (ctx.caller.kind !== 'user') {
+      throw new ExperienceRejection(
+        'MODE_SWITCH_UNAUTHORIZED',
+        'Only an authenticated user with independent configuration permission may switch the review mode; Bot and Worker cannot switch themselves'
+      )
+    }
+    if (!this.isModeSwitchAuthorized(ctx)) {
+      throw new ExperienceRejection(
+        'MODE_SWITCH_UNAUTHORIZED',
+        'The authenticated user is not allowed by trusted plugin configuration to switch the review mode'
+      )
+    }
+  }
+
+  private async setModeInternal(
+    ctx: HostTrustedContext,
+    mode: AcceptanceMode
+  ): Promise<ExperienceModeResult> {
+    this.assertCanSwitchMode(ctx)
     const bankId = this.resolveBankIdFor(ctx)
     const store = await this.readStore()
     const key = this.namespaceKey(bankId, ctx.projectKey)
     const ns = this.namespaceFor(store, key, true)
-    if (ns.mode === 'bot') {
-      if (ctx.caller.kind !== 'bot' || ctx.caller.id !== ctx.targetBotId) {
-        throw new ExperienceRejection(
-          'MODE_SWITCH_UNAUTHORIZED',
-          'In Bot review mode only the dispatch-main Bot may switch the review mode'
-        )
-      }
-    } else if (ctx.caller.kind !== 'user') {
-      throw new ExperienceRejection(
-        'MODE_SWITCH_UNAUTHORIZED',
-        'In human review mode only the authenticated user may switch the review mode'
-      )
-    }
     ns.mode = mode
     await this.writeStore(store)
     return { ok: true, mode }

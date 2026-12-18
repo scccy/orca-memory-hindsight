@@ -72,7 +72,8 @@ describe('S08 experience acceptance (plugin side)', () => {
     storage = createMemoryOutboxStorage()
     provider = new HindsightMemoryProvider({
       adminConfig: { endpoint },
-      acceptanceStorage: storage
+      acceptanceStorage: storage,
+      modeSwitch: { allowedUserIds: [REVIEWER_USER.id] }
     })
     host = createMockHostChannel(provider.experienceAcceptance)
   })
@@ -325,7 +326,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       )
       expect(otherBotList.code).toBe('CALLER_UNAUTHORIZED')
 
-      const switched = requireOk(await host.setMode(trusted(), 'human'))
+      const switched = requireOk(await host.setMode(userTrusted(), 'human'))
       expect(switched.mode).toBe('human')
       expect(requireOk(await host.getMode(userTrusted())).mode).toBe('human')
 
@@ -417,7 +418,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       const { jia, yi, bing, oldRun } = seedAc21Scenario()
       const defaultList = requireOk(await host.list(userTrusted()))
 
-      const switched = requireOk(await host.setMode(trusted(), 'human'))
+      const switched = requireOk(await host.setMode(userTrusted(), 'human'))
       expect(switched.mode).toBe('human')
 
       const humanList = requireOk(await host.list(userTrusted()))
@@ -615,7 +616,7 @@ describe('S08 experience acceptance (plugin side)', () => {
         caller: USER_ACCEPT,
         actorId: 'legacy-actor'
       })
-      expect(requireOk(await host.setMode(botWithLegacyActor, 'human')).mode).toBe('human')
+      expect(requireOk(await host.setMode(userWithLegacyActor, 'human')).mode).toBe('human')
 
       const botSpoof = trusted({
         caller: { kind: 'bot', id: TARGET_BOT },

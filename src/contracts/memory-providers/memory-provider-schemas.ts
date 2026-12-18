@@ -266,12 +266,37 @@ export const MemoryAfterTurnInputSchema = lazyZodSchema(() =>
 )
 export type MemoryAfterTurnInput = z.infer<typeof MemoryAfterTurnInputSchema>
 
+export const MEMORY_SESSION_MCP_TOOL_OPERATION_ACCESS = ['read', 'write'] as const
+export type MemorySessionMcpToolOperationAccess =
+  (typeof MEMORY_SESSION_MCP_TOOL_OPERATION_ACCESS)[number]
+
+export const MEMORY_SESSION_MCP_TOOL_OPERATION_SCOPES = [
+  'botPrivate',
+  'botProject',
+  'projectShared',
+  'sessionScratch'
+] as const
+export type MemorySessionMcpToolOperationScope =
+  (typeof MEMORY_SESSION_MCP_TOOL_OPERATION_SCOPES)[number]
+
+export const MemorySessionMcpToolOperationSchema = lazyZodSchema(() =>
+  z.object({
+    name: z.string().min(1),
+    access: z.enum(MEMORY_SESSION_MCP_TOOL_OPERATION_ACCESS),
+    scope: z.enum(MEMORY_SESSION_MCP_TOOL_OPERATION_SCOPES).optional()
+  })
+)
+export type MemorySessionMcpToolOperation = z.infer<
+  typeof MemorySessionMcpToolOperationSchema
+>
+
 export const MemorySessionMcpConfigSchema = lazyZodSchema(() =>
   z.object({
     name: z.string().min(1).optional(),
     transport: z.enum(['http', 'stdio']),
     url: z.string().url().optional(),
     headers: z.record(z.string(), z.string()).optional(),
+    toolOperations: z.array(MemorySessionMcpToolOperationSchema).optional(),
     command: z.string().min(1).optional(),
     args: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional()
