@@ -191,6 +191,33 @@ export class HindsightHttpClient extends HindsightTransport {
     return res.status !== 404 && res.data?.success !== false
   }
 
+  async updateDocumentTags(
+    bankId: string,
+    documentId: string,
+    patch: { addTags?: readonly string[]; removeTags?: readonly string[] },
+    opts: RequestOptions = {}
+  ): Promise<{ tags?: string[] }> {
+    this.guard(bankId, 'write')
+    const path = this.bankPath(bankId, `/documents/${encodeURIComponent(documentId)}`)
+    const payload: { add_tags?: string[]; remove_tags?: string[] } = {}
+    if (patch.addTags && patch.addTags.length > 0) {
+      payload.add_tags = [...patch.addTags]
+    }
+    if (patch.removeTags && patch.removeTags.length > 0) {
+      payload.remove_tags = [...patch.removeTags]
+    }
+    const res = await this.requestJson<{ success?: boolean; tags?: string[] }>(
+      'PATCH',
+      path,
+      payload,
+      opts
+    )
+    if (res.status === 404 || res.data?.success === false) {
+      throw new HindsightHttpError('PATCH', path, res.status, res.rawText)
+    }
+    return res.data ?? {}
+  }
+
   async clearMemories(bankId: string, opts: RequestOptions = {}): Promise<void> {
     this.guard(bankId, 'write')
     await this.requestJson('DELETE', this.bankPath(bankId, '/memories'), undefined, opts)

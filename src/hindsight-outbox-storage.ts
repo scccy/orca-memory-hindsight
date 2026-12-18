@@ -84,6 +84,24 @@ export function createFileOutboxStorage(filePath: string): HindsightOutboxStorag
   }
 }
 
+export function createMemoryOutboxStorage(
+  seed?: Record<string, unknown>
+): HindsightOutboxStorage {
+  const values = new Map<string, unknown>(Object.entries(seed ?? {}))
+  return {
+    get: async (key) => {
+      const value = values.get(key)
+      return value === undefined ? null : structuredClone(value)
+    },
+    set: async (key, value) => {
+      values.set(key, structuredClone(value))
+    },
+    delete: async (key) => {
+      values.delete(key)
+    }
+  }
+}
+
 export function parseOutboxSnapshot(raw: unknown): PersistedOutboxSnapshot | null {
   if (!isRecord(raw) || raw.version !== 1) {
     return null

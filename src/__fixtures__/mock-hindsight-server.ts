@@ -23,6 +23,8 @@ export type MockHindsightBehavior = {
   legacyPagesOnly: boolean
   knowledgeBanksEnabled: boolean
   bankConfigApiEnabled: boolean
+  deferAsyncRetain: boolean
+  failDocumentTagPatchForDocIds: Set<string>
 }
 
 export class MockHindsightServer {
@@ -35,7 +37,9 @@ export class MockHindsightServer {
     recallStatus: 200,
     legacyPagesOnly: false,
     knowledgeBanksEnabled: true,
-    bankConfigApiEnabled: true
+    bankConfigApiEnabled: true,
+    deferAsyncRetain: false,
+    failDocumentTagPatchForDocIds: new Set<string>()
   }
 
   readonly banks = new Map<
@@ -44,6 +48,7 @@ export class MockHindsightServer {
       name?: string
       knowledgeBanks: string[]
       memories: StoredMemory[]
+      pendingMemories: StoredMemory[]
       pages: { id: string; name: string; description?: string; snippet?: string }[]
     }
   >()
@@ -54,10 +59,51 @@ export class MockHindsightServer {
   private ensureBankState(bankId: string) {
     let state = this.banks.get(bankId)
     if (!state) {
-      state = { name: bankId, knowledgeBanks: [], memories: [], pages: [] }
+      state = { name: bankId, knowledgeBanks: [], memories: [], pendingMemories: [], pages: [] }
       this.banks.set(bankId, state)
     }
     return state
+  }
+
+  seedDocument(
+    bankId: string,
+    input: {
+      documentId: string
+      content: string
+      tags: string[]
+      metadata?: Record<string, string>
+      pending?: boolean
+    }
+  ): void {
+    const state = this.ensureBankState(bankId)
+    const idNumber = state.memories.length + state.pendingMemories.length + 1
+    const memory: StoredMemory = {
+      id: `mem-${idNumber}`,
+      content: input.content,
+      documentId: input.documentId,
+      tags: [...input.tags],
+      metadata: { ...(input.metadata ?? {}) }
+    }
+    if (input.pending) {
+      state.pendingMemories.push(memory)
+    } else {
+      state.memories.push(memory)
+    }
+  }
+
+  completePendingDocument(bankId: string, documentId?: string): number {
+    const bank = this.banks.get(bankId)
+    if (!bank) {
+      return 0
+    }
+    const completed = bank.pendingMemories.filter(
+      (m) => documentId === undefined || m.documentId === documentId
+    )
+    bank.pendingMemories = bank.pendingMemories.filter(
+      (m) => documentId !== undefined && m.documentId !== documentId
+    )
+    bank.memories.push(...completed)
+    return completed.length
   }
 
   async start(): Promise<string> {
@@ -193,10 +239,14 @@ export class MockHindsightServer {
     if (sub[0] === 'memories' && sub.length === 1) {
       if (method === 'POST') {
         const items = Array.isArray(body?.items) ? body.items.filter(isRecordValue) : []
+        const defer = Boolean(body?.async) && this.behavior.deferAsyncRetain
         for (const item of items) {
-          const docId = String(item.document_id ?? `doc-${bank.memories.length + 1}`)
+          const docId = String(
+            item.document_id ?? `doc-${bank.memories.length + bank.pendingMemories.length + 1}`
+          )
           if (item.update_mode === 'replace') {
             bank.memories = bank.memories.filter((m) => m.documentId !== docId)
+            bank.pendingMemories = bank.pendingMemories.filter((m) => m.documentId !== docId)
           }
           const metadata: Record<string, string> = {}
           if (isRecordValue(item.metadata)) {
@@ -204,14 +254,19 @@ export class MockHindsightServer {
               metadata[k] = String(v)
             }
           }
-          bank.memories.push({
-            id: `mem-${bank.memories.length + 1}`,
+          const memory: StoredMemory = {
+            id: `mem-${bank.memories.length + bank.pendingMemories.length + 1}`,
             content: String(item.content ?? ''),
             context: typeof item.context === 'string' ? item.context : undefined,
             documentId: docId,
             tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
             metadata
-          })
+          }
+          if (defer) {
+            bank.pendingMemories.push(memory)
+          } else {
+            bank.memories.push(memory)
+          }
         }
         return send(200, {
           success: true,
@@ -223,6 +278,7 @@ export class MockHindsightServer {
       }
       if (method === 'DELETE') {
         bank.memories = []
+        bank.pendingMemories = []
         return send(200, { success: true })
       }
     }
@@ -269,22 +325,65 @@ export class MockHindsightServer {
 
     if (sub[0] === 'documents') {
       if (method === 'GET' && sub.length === 1) {
-        const seen = new Map<string, StoredMemory>()
-        for (const m of bank.memories) {
-          seen.set(m.documentId, m)
+        const seen = new Map<string, { memory: StoredMemory; pending: boolean }>()
+        for (const m of bank.pendingMemories) {
+          seen.set(m.documentId, { memory: m, pending: true })
         }
-        const items = [...seen.values()].map((m) => ({
-          id: m.documentId,
+        for (const m of bank.memories) {
+          seen.set(m.documentId, { memory: m, pending: false })
+        }
+        const items = [...seen.values()].map(({ memory, pending }) => ({
+          id: memory.documentId,
           bank_id: bankId,
-          tags: m.tags,
-          text_length: m.content.length,
-          memory_unit_count: 1
+          tags: memory.tags,
+          text_length: pending ? 0 : memory.content.length,
+          memory_unit_count: pending ? 0 : 1
         }))
         return send(200, { items, total: items.length, limit: 50, offset: 0 })
+      }
+      if (method === 'PATCH' && sub.length >= 2) {
+        const docId = sub.slice(1).join('/')
+        if (this.behavior.failDocumentTagPatchForDocIds.has(docId)) {
+          return send(500, { detail: 'document patch failed' })
+        }
+        const targetMemories = bank.memories.filter((m) => m.documentId === docId)
+        const targetPending = bank.pendingMemories.filter((m) => m.documentId === docId)
+        if (targetMemories.length === 0 && targetPending.length === 0) {
+          return send(404, { detail: `Document '${docId}' not found` })
+        }
+        const hasReplace = Array.isArray(body?.tags)
+        const hasAdd = Array.isArray(body?.add_tags)
+        const hasRemove = Array.isArray(body?.remove_tags)
+        if (hasReplace && (hasAdd || hasRemove)) {
+          return send(422, { detail: 'cannot combine tags with add_tags/remove_tags' })
+        }
+        const currentTags = [...(targetMemories[0] ?? targetPending[0]).tags]
+        let nextTags = currentTags
+        if (hasReplace) {
+          nextTags = (body!.tags as unknown[]).map(String)
+        } else {
+          const next = new Set(currentTags)
+          if (hasAdd) {
+            for (const tag of body!.add_tags as unknown[]) {
+              next.add(String(tag))
+            }
+          }
+          if (hasRemove) {
+            for (const tag of body!.remove_tags as unknown[]) {
+              next.delete(String(tag))
+            }
+          }
+          nextTags = [...next]
+        }
+        for (const m of [...targetMemories, ...targetPending]) {
+          m.tags = [...nextTags]
+        }
+        return send(200, { success: true, document_id: docId, tags: nextTags })
       }
       if (method === 'DELETE' && sub.length >= 2) {
         const docId = sub.slice(1).join('/')
         bank.memories = bank.memories.filter((m) => m.documentId !== docId)
+        bank.pendingMemories = bank.pendingMemories.filter((m) => m.documentId !== docId)
         return send(200, { success: true })
       }
     }

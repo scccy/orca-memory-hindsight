@@ -1,4 +1,5 @@
 import type { HindsightHttpClient } from './hindsight-client.js'
+import { EXPERIENCE_WIP_TAG } from './experience-acceptance.js'
 import type {
   BeforeTurnOutcomeDetails,
   BeforeTurnStrategy,
@@ -39,7 +40,10 @@ async function runInjectionStep(
     { query: prompt, budget: 'low', max_tokens: 1536, tags, tags_match: 'any' },
     { timeoutMs }
   )
-  const items = (recall.results ?? []).map((r) => r.text.trim()).filter(Boolean)
+  const items = (recall.results ?? [])
+    .filter((r) => !(r.tags ?? []).includes(EXPERIENCE_WIP_TAG))
+    .map((r) => r.text.trim())
+    .filter(Boolean)
   return items.length > 0 ? `Recalled Memories:\n${items.map((t) => `- ${t}`).join('\n')}` : null
 }
 

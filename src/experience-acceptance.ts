@@ -1,0 +1,875 @@
+import type { HindsightHttpClient } from './hindsight-client.js'
+import type { HindsightOutboxStorage } from './hindsight-outbox-storage.js'
+import { createMemoryOutboxStorage } from './hindsight-outbox-storage.js'
+import {
+  adaptHostTrustedContext,
+  createHostTrustedContextAdapter,
+  HostTrustedContextError,
+  type AcceptanceMode,
+  type HostCaller,
+  type HostCallerKind,
+  type HostTrustedContext,
+  type HostTrustedContextAdapter
+} from './host-trusted-context.js'
+import type { HindsightDocumentListItem } from './hindsight-types.js'
+
+export const EXPERIENCE_ACCEPTANCE_STORAGE_KEY = 'hindsight.experienceAcceptance.v1'
+export const EXPERIENCE_WIP_TAG = 'wip'
+
+export const EXPERIENCE_DECISION_ACTIONS = ['accept', 'reject'] as const
+export type ExperienceDecisionAction = (typeof EXPERIENCE_DECISION_ACTIONS)[number]
+
+export const EXPERIENCE_DECISION_STATES = ['unselected', 'accepted', 'rejected'] as const
+export type ExperienceDecisionState = (typeof EXPERIENCE_DECISION_STATES)[number]
+
+export const EXPERIENCE_PROMOTION_STATES = [
+  'not_selected',
+  'not_applicable',
+  'pending',
+  'promoted',
+  'failed'
+] as const
+export type ExperiencePromotionState = (typeof EXPERIENCE_PROMOTION_STATES)[number]
+
+export type ExperienceOwnershipContext = Pick<
+  HostTrustedContext,
+  'targetBotId' | 'projectKey' | 'worktreeId' | 'runId' | 'dispatchId'
+>
+
+export function experienceRunTag(runId: string): string {
+  return `run:${runId}`
+}
+
+export function experienceDispatchTag(dispatchId: string): string {
+  return `dispatch:${dispatchId}`
+}
+
+export function experienceWorktreeTag(worktreeId: string): string {
+  return `worktree:${worktreeId}`
+}
+
+export function buildExperienceTags(ctx: ExperienceOwnershipContext): string[] {
+  return [
+    'scope:private',
+    `project:${ctx.projectKey}`,
+    EXPERIENCE_WIP_TAG,
+    experienceRunTag(ctx.runId),
+    experienceDispatchTag(ctx.dispatchId),
+    experienceWorktreeTag(ctx.worktreeId)
+  ]
+}
+
+export function experienceDocumentId(
+  ctx: Pick<HostTrustedContext, 'targetBotId' | 'projectKey' | 'worktreeId' | 'runId' | 'dispatchId'>,
+  experienceId: string
+): string {
+  return `experience::${ctx.targetBotId}::${ctx.projectKey}::${ctx.worktreeId}::${ctx.runId}::${ctx.dispatchId}::${experienceId}`
+}
+
+export type ExperienceAcceptanceErrorCode =
+  | 'INVALID_HOST_CONTEXT'
+  | 'INVALID_REQUEST'
+  | 'PERMISSION_DENIED'
+  | 'CALLER_UNAUTHORIZED'
+  | 'DECIDER_UNAUTHORIZED'
+  | 'MODE_SWITCH_UNAUTHORIZED'
+  | 'MODE_MISMATCH'
+  | 'OWNERSHIP_MISMATCH'
+  | 'ALREADY_PROMOTED'
+  | 'UNSUPPORTED_OPERATION'
+
+export type ExperienceAcceptanceErrorPayload = {
+  code: ExperienceAcceptanceErrorCode
+  message: string
+  documentId?: string
+}
+
+export type ExperienceAcceptanceFailure = {
+  ok: false
+  error: ExperienceAcceptanceErrorPayload
+}
+
+export type ExperienceOwnership = {
+  bankId: string
+  botId: string
+  projectKey: string
+  worktreeId: string
+  runId: string
+  dispatchId: string
+}
+
+export type ExperienceWriteStatus = 'pending' | 'complete'
+
+export type ExperienceCandidate = {
+  documentId: string
+  bankId: string
+  ownership: ExperienceOwnership
+  tags: string[]
+  textLength?: number
+  memoryUnitCount?: number
+  writeStatus: ExperienceWriteStatus
+  decision: ExperienceDecisionState
+  promotion: ExperiencePromotionState
+  promotionError?: string
+  decider?: HostCaller
+  decidedAt?: string
+  promotedAt?: string
+}
+
+export type ExperienceCandidateListResult = {
+  ok: true
+  bankId: string
+  mode: AcceptanceMode
+  targetBotId: string
+  projectKey: string
+  worktreeId: string
+  runId: string
+  dispatchId: string
+  items: ExperienceCandidate[]
+}
+
+export type ExperienceDecisionResult = {
+  ok: true
+  mode: AcceptanceMode
+  item: ExperienceCandidate
+}
+
+export type ExperiencePromotionItemResult = {
+  documentId: string
+  decision: 'accepted'
+  promotion: 'promoted' | 'failed'
+  promotionError?: string
+  writeStatus?: ExperienceWriteStatus
+}
+
+export type ExperiencePromotionResult = {
+  ok: true
+  bankId: string
+  dispatchId: string
+  runId: string
+  hasFailures: boolean
+  allAcceptedPromoted: boolean
+  items: ExperiencePromotionItemResult[]
+}
+
+export type ExperienceModeResult = {
+  ok: true
+  mode: AcceptanceMode
+}
+
+export type ExperienceAcceptanceRequest =
+  | { op: 'list' }
+  | { op: 'state' }
+  | { op: 'decide'; documentId: string; decision: ExperienceDecisionAction }
+  | { op: 'promote' }
+  | { op: 'getMode' }
+  | { op: 'setMode'; mode: AcceptanceMode }
+
+export type ExperienceAcceptanceResponse =
+  | ExperienceCandidateListResult
+  | ExperienceDecisionResult
+  | ExperiencePromotionResult
+  | ExperienceModeResult
+  | ExperienceAcceptanceFailure
+
+export type ExperienceAcceptanceCallOptions = {
+  /** Ignored on purpose: identity is never read from HTTP headers. */
+  headers?: Record<string, string>
+}
+
+export type HindsightExperienceAcceptanceOptions = {
+  client: HindsightHttpClient
+  endpoint: string
+  resolveBankId: (botId: string) => string
+  storage?: HindsightOutboxStorage
+  storageKey?: string
+  adapter?: HostTrustedContextAdapter
+}
+
+type PersistedDecision = {
+  decision: 'accepted' | 'rejected'
+  deciderKind: HostCallerKind
+  deciderId: string
+  mode: AcceptanceMode
+  decidedAt: string
+  promotion: 'pending' | 'promoted' | 'failed' | 'not_applicable'
+  promotionError?: string
+  promotedAt?: string
+}
+
+type NamespaceState = {
+  mode: AcceptanceMode
+  decisions: Record<string, PersistedDecision>
+}
+
+type AcceptanceStore = {
+  version: 1
+  namespaces: Record<string, NamespaceState>
+}
+
+export class ExperienceRejection extends Error {
+  readonly code: ExperienceAcceptanceErrorCode
+  readonly documentId?: string
+
+  constructor(code: ExperienceAcceptanceErrorCode, message: string, documentId?: string) {
+    super(message)
+    this.name = 'ExperienceRejection'
+    this.code = code
+    this.documentId = documentId
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasBankReadPermission(permissions: HostTrustedContext['permissions']): boolean {
+  return permissions.botPrivate !== 'none' || permissions.botProject !== 'none'
+}
+
+function hasBankWritePermission(permissions: HostTrustedContext['permissions']): boolean {
+  return permissions.botPrivate === 'rw' || permissions.botProject === 'rw'
+}
+
+function parseStore(raw: unknown): AcceptanceStore {
+  const store: AcceptanceStore = { version: 1, namespaces: {} }
+  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.namespaces)) {
+    return store
+  }
+  for (const [namespaceKey, value] of Object.entries(raw.namespaces)) {
+    if (!isRecord(value)) {
+      continue
+    }
+    const mode: AcceptanceMode = value.mode === 'human' ? 'human' : 'bot'
+    const decisions: Record<string, PersistedDecision> = {}
+    if (isRecord(value.decisions)) {
+      for (const [documentId, entry] of Object.entries(value.decisions)) {
+        if (!isRecord(entry)) {
+          continue
+        }
+        const decision =
+          entry.decision === 'accepted' || entry.decision === 'rejected' ? entry.decision : null
+        if (!decision) {
+          continue
+        }
+        if (
+          typeof entry.deciderKind !== 'string' ||
+          typeof entry.deciderId !== 'string' ||
+          typeof entry.decidedAt !== 'string'
+        ) {
+          continue
+        }
+        const deciderKind: HostCallerKind = entry.deciderKind === 'user' ? 'user' : 'bot'
+        const entryMode: AcceptanceMode = entry.mode === 'human' ? 'human' : 'bot'
+        const promotion =
+          decision === 'rejected'
+            ? 'not_applicable'
+            : entry.promotion === 'promoted' ||
+                entry.promotion === 'failed' ||
+                entry.promotion === 'pending'
+              ? entry.promotion
+              : 'pending'
+        decisions[documentId] = {
+          decision,
+          deciderKind,
+          deciderId: entry.deciderId,
+          mode: entryMode,
+          decidedAt: entry.decidedAt,
+          promotion,
+          ...(typeof entry.promotionError === 'string'
+            ? { promotionError: entry.promotionError }
+            : {}),
+          ...(typeof entry.promotedAt === 'string' ? { promotedAt: entry.promotedAt } : {})
+        }
+      }
+    }
+    store.namespaces[namespaceKey] = { mode, decisions }
+  }
+  return store
+}
+
+function parseRequest(raw: unknown): ExperienceAcceptanceRequest {
+  if (!isRecord(raw) || typeof raw.op !== 'string') {
+    throw new ExperienceRejection(
+      'INVALID_REQUEST',
+      'Request must be an object with a string op'
+    )
+  }
+  switch (raw.op) {
+    case 'list':
+    case 'state':
+    case 'promote':
+    case 'getMode':
+      return { op: raw.op }
+    case 'decide': {
+      if (typeof raw.documentId !== 'string' || raw.documentId.trim() === '') {
+        throw new ExperienceRejection('INVALID_REQUEST', 'decide requires a non-empty documentId')
+      }
+      if (raw.decision !== 'accept' && raw.decision !== 'reject') {
+        throw new ExperienceRejection(
+          'INVALID_REQUEST',
+          "decide requires decision 'accept' or 'reject'",
+          raw.documentId
+        )
+      }
+      return { op: 'decide', documentId: raw.documentId.trim(), decision: raw.decision }
+    }
+    case 'setMode': {
+      if (raw.mode !== 'bot' && raw.mode !== 'human') {
+        throw new ExperienceRejection('INVALID_REQUEST', "setMode requires mode 'bot' or 'human'")
+      }
+      return { op: 'setMode', mode: raw.mode }
+    }
+    default:
+      throw new ExperienceRejection(
+        'UNSUPPORTED_OPERATION',
+        `Unsupported operation '${raw.op}'`
+      )
+  }
+}
+
+function requiredCandidateTags(ctx: HostTrustedContext): string[] {
+  return [
+    EXPERIENCE_WIP_TAG,
+    'scope:private',
+    `project:${ctx.projectKey}`,
+    experienceRunTag(ctx.runId),
+    experienceDispatchTag(ctx.dispatchId),
+    experienceWorktreeTag(ctx.worktreeId)
+  ]
+}
+
+function isWriteComplete(doc: HindsightDocumentListItem): boolean {
+  if (doc.text_length !== undefined && doc.text_length <= 0) {
+    return false
+  }
+  if (doc.memory_unit_count !== undefined && doc.memory_unit_count <= 0) {
+    return false
+  }
+  return true
+}
+
+function promotionRemovalTags(ctx: HostTrustedContext): string[] {
+  return [EXPERIENCE_WIP_TAG, experienceRunTag(ctx.runId), experienceWorktreeTag(ctx.worktreeId)]
+}
+
+export class HindsightExperienceAcceptance {
+  readonly storageKey: string
+  private readonly client: HindsightHttpClient
+  private readonly endpoint: string
+  private readonly resolveBankId: (botId: string) => string
+  private readonly storage: HindsightOutboxStorage
+  private readonly adapter: HostTrustedContextAdapter
+
+  constructor(options: HindsightExperienceAcceptanceOptions) {
+    this.client = options.client
+    this.endpoint = options.endpoint.replace(/\/+$/, '')
+    this.resolveBankId = options.resolveBankId
+    this.storage = options.storage ?? createMemoryOutboxStorage()
+    this.storageKey = options.storageKey ?? EXPERIENCE_ACCEPTANCE_STORAGE_KEY
+    this.adapter = options.adapter ?? createHostTrustedContextAdapter()
+  }
+
+  async handleHostCall(
+    trustedContext: unknown,
+    request: unknown,
+    _options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceAcceptanceResponse> {
+    try {
+      const ctx = this.adaptTrustedContext(trustedContext)
+      const parsed = parseRequest(request)
+      switch (parsed.op) {
+        case 'list':
+        case 'state':
+          return await this.listCandidatesInternal(ctx)
+        case 'getMode':
+          return await this.getModeInternal(ctx)
+        case 'setMode':
+          return await this.setModeInternal(ctx, parsed.mode)
+        case 'decide':
+          return await this.decideInternal(ctx, parsed.documentId, parsed.decision)
+        case 'promote':
+          return await this.promoteInternal(ctx)
+      }
+    } catch (error) {
+      if (error instanceof ExperienceRejection) {
+        return {
+          ok: false,
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(error.documentId !== undefined ? { documentId: error.documentId } : {})
+          }
+        }
+      }
+      throw error
+    }
+  }
+
+  async listCandidates(
+    trustedContext: unknown,
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceCandidateListResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(trustedContext, { op: 'list' }, options)) as
+      | ExperienceCandidateListResult
+      | ExperienceAcceptanceFailure
+  }
+
+  async decide(
+    trustedContext: unknown,
+    input: { documentId: string; decision: ExperienceDecisionAction },
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceDecisionResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(
+      trustedContext,
+      { op: 'decide', documentId: input.documentId, decision: input.decision },
+      options
+    )) as ExperienceDecisionResult | ExperienceAcceptanceFailure
+  }
+
+  async promoteAccepted(
+    trustedContext: unknown,
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperiencePromotionResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(trustedContext, { op: 'promote' }, options)) as
+      | ExperiencePromotionResult
+      | ExperienceAcceptanceFailure
+  }
+
+  async retryPromotion(
+    trustedContext: unknown,
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperiencePromotionResult | ExperienceAcceptanceFailure> {
+    return this.promoteAccepted(trustedContext, options)
+  }
+
+  async getMode(
+    trustedContext: unknown,
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceModeResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(trustedContext, { op: 'getMode' }, options)) as
+      | ExperienceModeResult
+      | ExperienceAcceptanceFailure
+  }
+
+  async setMode(
+    trustedContext: unknown,
+    mode: AcceptanceMode,
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceModeResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(trustedContext, { op: 'setMode', mode }, options)) as
+      | ExperienceModeResult
+      | ExperienceAcceptanceFailure
+  }
+
+  protected adaptTrustedContext(input: unknown): HostTrustedContext {
+    try {
+      return adaptHostTrustedContext(input, this.adapter)
+    } catch (error) {
+      if (error instanceof HostTrustedContextError) {
+        throw new ExperienceRejection('INVALID_HOST_CONTEXT', error.message)
+      }
+      throw error
+    }
+  }
+
+  private async readStore(): Promise<AcceptanceStore> {
+    return parseStore(await this.storage.get(this.storageKey))
+  }
+
+  private async writeStore(store: AcceptanceStore): Promise<void> {
+    await this.storage.set(this.storageKey, store)
+  }
+
+  private namespaceKey(bankId: string, projectKey: string): string {
+    return `${this.endpoint}|${bankId}|${projectKey}`
+  }
+
+  private namespaceFor(
+    store: AcceptanceStore,
+    key: string,
+    create: boolean
+  ): NamespaceState {
+    const existing = store.namespaces[key]
+    if (existing) {
+      return existing
+    }
+    const fresh: NamespaceState = { mode: 'bot', decisions: {} }
+    if (create) {
+      store.namespaces[key] = fresh
+    }
+    return fresh
+  }
+
+  private resolveBankIdFor(ctx: HostTrustedContext): string {
+    const bankId = this.resolveBankId(ctx.targetBotId)
+    if (!bankId) {
+      throw new ExperienceRejection(
+        'INVALID_HOST_CONTEXT',
+        'Trusted host context did not resolve to a Hindsight Bank'
+      )
+    }
+    return bankId
+  }
+
+  private authorizeReadCaller(ctx: HostTrustedContext): void {
+    if (!hasBankReadPermission(ctx.permissions)) {
+      throw new ExperienceRejection(
+        'PERMISSION_DENIED',
+        'Current effective permissions do not include the Bot memory bank'
+      )
+    }
+    if (ctx.caller.kind === 'bot' && ctx.caller.id !== ctx.targetBotId) {
+      throw new ExperienceRejection(
+        'CALLER_UNAUTHORIZED',
+        'Only the dispatch-main Bot or a user reviewer may access this dispatch review'
+      )
+    }
+  }
+
+  private authorizeReviewer(ctx: HostTrustedContext, mode: AcceptanceMode): void {
+    if (!hasBankWritePermission(ctx.permissions)) {
+      throw new ExperienceRejection(
+        'PERMISSION_DENIED',
+        'Current effective permissions do not allow reviewing Bot memory bank experiences'
+      )
+    }
+    if (mode === 'bot') {
+      if (ctx.caller.kind !== 'bot' || ctx.caller.id !== ctx.targetBotId) {
+        throw new ExperienceRejection(
+          'DECIDER_UNAUTHORIZED',
+          'In Bot review mode only the dispatch-main Bot may decide or promote'
+        )
+      }
+      return
+    }
+    if (ctx.caller.kind !== 'user') {
+      throw new ExperienceRejection(
+        'DECIDER_UNAUTHORIZED',
+        'In human review mode only the user may decide or promote; Bot proxy is rejected'
+      )
+    }
+  }
+
+  private assertHostModeMatches(ctx: HostTrustedContext, mode: AcceptanceMode): void {
+    if (ctx.reviewMode !== undefined && ctx.reviewMode !== mode) {
+      throw new ExperienceRejection(
+        'MODE_MISMATCH',
+        `Host-reported review mode '${ctx.reviewMode}' does not match plugin mode '${mode}'`
+      )
+    }
+  }
+
+  private async listAllDocuments(bankId: string): Promise<HindsightDocumentListItem[]> {
+    const limit = 50
+    const seen = new Map<string, HindsightDocumentListItem>()
+    for (let page = 0; page < 20; page++) {
+      const res = await this.client.listDocuments(bankId, { limit, offset: page * limit })
+      const items = res.items ?? []
+      let added = 0
+      for (const item of items) {
+        if (typeof item.id !== 'string' || item.id === '' || seen.has(item.id)) {
+          continue
+        }
+        seen.set(item.id, item)
+        added += 1
+      }
+      if (items.length < limit) {
+        break
+      }
+      if (typeof res.total === 'number' && seen.size >= res.total) {
+        break
+      }
+      if (added === 0) {
+        break
+      }
+    }
+    return [...seen.values()]
+  }
+
+  private candidateFromDoc(
+    ctx: HostTrustedContext,
+    bankId: string,
+    doc: HindsightDocumentListItem,
+    persisted: PersistedDecision | undefined
+  ): ExperienceCandidate {
+    const writeStatus: ExperienceWriteStatus = isWriteComplete(doc) ? 'complete' : 'pending'
+    let decision: ExperienceDecisionState = 'unselected'
+    let promotion: ExperiencePromotionState = 'not_selected'
+    let promotionError: string | undefined
+    let decider: HostCaller | undefined
+    let decidedAt: string | undefined
+    let promotedAt: string | undefined
+    if (persisted) {
+      decision = persisted.decision
+      if (persisted.decision === 'rejected') {
+        promotion = 'not_applicable'
+      } else {
+        promotion = persisted.promotion === 'not_applicable' ? 'pending' : persisted.promotion
+      }
+      promotionError = persisted.promotionError
+      decider = { kind: persisted.deciderKind, id: persisted.deciderId }
+      decidedAt = persisted.decidedAt
+      promotedAt = persisted.promotedAt
+    }
+    return {
+      documentId: doc.id,
+      bankId,
+      ownership: {
+        bankId,
+        botId: ctx.targetBotId,
+        projectKey: ctx.projectKey,
+        worktreeId: ctx.worktreeId,
+        runId: ctx.runId,
+        dispatchId: ctx.dispatchId
+      },
+      tags: [...(doc.tags ?? [])],
+      ...(doc.text_length !== undefined ? { textLength: doc.text_length } : {}),
+      ...(doc.memory_unit_count !== undefined ? { memoryUnitCount: doc.memory_unit_count } : {}),
+      writeStatus,
+      decision,
+      promotion,
+      ...(promotionError ? { promotionError } : {}),
+      ...(decider ? { decider } : {}),
+      ...(decidedAt ? { decidedAt } : {}),
+      ...(promotedAt ? { promotedAt } : {})
+    }
+  }
+
+  private async computeCandidateItems(
+    ctx: HostTrustedContext,
+    bankId: string,
+    state: NamespaceState
+  ): Promise<ExperienceCandidate[]> {
+    const required = requiredCandidateTags(ctx)
+    const docs = await this.listAllDocuments(bankId)
+    const items: ExperienceCandidate[] = []
+    for (const doc of docs) {
+      const tags = doc.tags ?? []
+      if (!required.every((tag) => tags.includes(tag))) {
+        continue
+      }
+      items.push(this.candidateFromDoc(ctx, bankId, doc, state.decisions[doc.id]))
+    }
+    items.sort((a, b) => a.documentId.localeCompare(b.documentId))
+    return items
+  }
+
+  private async listCandidatesInternal(
+    ctx: HostTrustedContext
+  ): Promise<ExperienceCandidateListResult> {
+    this.authorizeReadCaller(ctx)
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
+    const items = await this.computeCandidateItems(ctx, bankId, ns)
+    return {
+      ok: true,
+      bankId,
+      mode: ns.mode,
+      targetBotId: ctx.targetBotId,
+      projectKey: ctx.projectKey,
+      worktreeId: ctx.worktreeId,
+      runId: ctx.runId,
+      dispatchId: ctx.dispatchId,
+      items
+    }
+  }
+
+  private async getModeInternal(ctx: HostTrustedContext): Promise<ExperienceModeResult> {
+    this.authorizeReadCaller(ctx)
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
+    return { ok: true, mode: ns.mode }
+  }
+
+  private async setModeInternal(
+    ctx: HostTrustedContext,
+    mode: AcceptanceMode
+  ): Promise<ExperienceModeResult> {
+    if (ctx.caller.kind !== 'user') {
+      throw new ExperienceRejection(
+        'MODE_SWITCH_UNAUTHORIZED',
+        'Only the user may switch the experience review mode'
+      )
+    }
+    if (!hasBankWritePermission(ctx.permissions)) {
+      throw new ExperienceRejection(
+        'PERMISSION_DENIED',
+        'Current effective permissions do not allow switching the experience review mode'
+      )
+    }
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const key = this.namespaceKey(bankId, ctx.projectKey)
+    const ns = this.namespaceFor(store, key, true)
+    ns.mode = mode
+    await this.writeStore(store)
+    return { ok: true, mode }
+  }
+
+  private async decideInternal(
+    ctx: HostTrustedContext,
+    documentId: string,
+    action: ExperienceDecisionAction
+  ): Promise<ExperienceDecisionResult> {
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const key = this.namespaceKey(bankId, ctx.projectKey)
+    const ns = this.namespaceFor(store, key, false)
+    const mode = ns.mode
+    this.authorizeReviewer(ctx, mode)
+    this.assertHostModeMatches(ctx, mode)
+    const items = await this.computeCandidateItems(ctx, bankId, ns)
+    const candidate = items.find((item) => item.documentId === documentId)
+    if (!candidate) {
+      throw new ExperienceRejection(
+        'OWNERSHIP_MISMATCH',
+        `Document is not a pending experience of dispatch '${ctx.dispatchId}' in this run/worktree/bank`,
+        documentId
+      )
+    }
+    const desired: 'accepted' | 'rejected' = action === 'accept' ? 'accepted' : 'rejected'
+    const existing = ns.decisions[documentId]
+    if (existing) {
+      if (existing.decision === desired) {
+        return { ok: true, mode, item: candidate }
+      }
+      if (existing.promotion === 'promoted') {
+        throw new ExperienceRejection(
+          'ALREADY_PROMOTED',
+          'Cannot change the decision of an already promoted experience',
+          documentId
+        )
+      }
+    }
+    const mutableNs = this.namespaceFor(store, key, true)
+    const now = new Date().toISOString()
+    const persisted: PersistedDecision = {
+      decision: desired,
+      deciderKind: ctx.caller.kind,
+      deciderId: ctx.caller.id,
+      mode,
+      decidedAt: now,
+      promotion: desired === 'accepted' ? 'pending' : 'not_applicable'
+    }
+    mutableNs.decisions[documentId] = persisted
+    await this.writeStore(store)
+    const updated: ExperienceCandidate = {
+      documentId: candidate.documentId,
+      bankId: candidate.bankId,
+      ownership: candidate.ownership,
+      tags: candidate.tags,
+      ...(candidate.textLength !== undefined ? { textLength: candidate.textLength } : {}),
+      ...(candidate.memoryUnitCount !== undefined
+        ? { memoryUnitCount: candidate.memoryUnitCount }
+        : {}),
+      writeStatus: candidate.writeStatus,
+      decision: desired,
+      promotion: desired === 'accepted' ? 'pending' : 'not_applicable',
+      decider: { kind: ctx.caller.kind, id: ctx.caller.id },
+      decidedAt: now
+    }
+    return { ok: true, mode, item: updated }
+  }
+
+  private async promoteInternal(ctx: HostTrustedContext): Promise<ExperiencePromotionResult> {
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const key = this.namespaceKey(bankId, ctx.projectKey)
+    const ns = this.namespaceFor(store, key, false)
+    const mode = ns.mode
+    this.authorizeReviewer(ctx, mode)
+    this.assertHostModeMatches(ctx, mode)
+    const items = await this.computeCandidateItems(ctx, bankId, ns)
+    const candidateById = new Map(items.map((item) => [item.documentId, item]))
+    const mutableNs = this.namespaceFor(store, key, true)
+    const acceptedDocumentIds = Object.entries(mutableNs.decisions)
+      .filter(([, entry]) => entry.decision === 'accepted')
+      .map(([docId]) => docId)
+      .sort((a, b) => a.localeCompare(b))
+    const results: ExperiencePromotionItemResult[] = []
+    for (const documentId of acceptedDocumentIds) {
+      const persisted = mutableNs.decisions[documentId]
+      if (!persisted) {
+        continue
+      }
+      const candidate = candidateById.get(documentId)
+      if (persisted.promotion === 'promoted') {
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'promoted',
+          writeStatus: candidate?.writeStatus ?? 'complete'
+        })
+        continue
+      }
+      if (!candidate) {
+        persisted.promotion = 'failed'
+        persisted.promotionError = 'DOCUMENT_NOT_FOUND'
+        delete persisted.promotedAt
+        await this.writeStore(store)
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'failed',
+          promotionError: 'DOCUMENT_NOT_FOUND'
+        })
+        continue
+      }
+      if (candidate.writeStatus !== 'complete') {
+        persisted.promotion = 'failed'
+        persisted.promotionError = 'WRITE_INCOMPLETE'
+        delete persisted.promotedAt
+        await this.writeStore(store)
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'failed',
+          promotionError: 'WRITE_INCOMPLETE',
+          writeStatus: candidate.writeStatus
+        })
+        continue
+      }
+      try {
+        await this.client.updateDocumentTags(bankId, documentId, {
+          removeTags: promotionRemovalTags(ctx)
+        })
+        persisted.promotion = 'promoted'
+        delete persisted.promotionError
+        persisted.promotedAt = new Date().toISOString()
+        await this.writeStore(store)
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'promoted',
+          writeStatus: candidate.writeStatus
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        persisted.promotion = 'failed'
+        persisted.promotionError = message
+        delete persisted.promotedAt
+        await this.writeStore(store)
+        results.push({
+          documentId,
+          decision: 'accepted',
+          promotion: 'failed',
+          promotionError: message,
+          writeStatus: candidate.writeStatus
+        })
+      }
+    }
+    const hasFailures = results.some((result) => result.promotion === 'failed')
+    return {
+      ok: true,
+      bankId,
+      dispatchId: ctx.dispatchId,
+      runId: ctx.runId,
+      hasFailures,
+      allAcceptedPromoted: !hasFailures,
+      items: results
+    }
+  }
+}

@@ -6,12 +6,14 @@ import {
   provisionBotBankKey
 } from './bank-scope.js'
 import { BotToolRelayScopeGuard } from './bot-key-relay.js'
+import { EXPERIENCE_WIP_TAG, HindsightExperienceAcceptance } from './experience-acceptance.js'
 import { HindsightHttpClient } from './hindsight-client.js'
 import {
   HindsightTurnOutbox,
   type HindsightAfterTurnInput,
   type HindsightOutboxStorage
 } from './hindsight-turn-outbox.js'
+import { createFileOutboxStorage, createMemoryOutboxStorage } from './hindsight-outbox-storage.js'
 import { HINDSIGHT_CAPABILITIES, HINDSIGHT_PROVIDER_DESCRIPTOR } from './hindsight-descriptor.js'
 import type {
   HindsightAdminConfig,
@@ -64,6 +66,7 @@ export type HindsightProviderOptions = {
   fetchImpl?: typeof fetch
   outboxStorage?: HindsightOutboxStorage
   outboxFilePath?: string
+  acceptanceStorage?: HindsightOutboxStorage
 }
 
 export class HindsightMemoryProvider implements MemoryProvider {
@@ -71,6 +74,7 @@ export class HindsightMemoryProvider implements MemoryProvider {
   readonly client: HindsightHttpClient
   readonly sharedKnowledge: HindsightSharedKnowledge
   readonly relayGuard: BotToolRelayScopeGuard
+  readonly experienceAcceptance: HindsightExperienceAcceptance
 
   private readonly defaultAdminConfig: HindsightAdminConfig
   private readonly defaultReflectTimeoutMs: number
@@ -104,6 +108,19 @@ export class HindsightMemoryProvider implements MemoryProvider {
     this.sharedKnowledge = new HindsightSharedKnowledge(this.client, (auth) =>
       this.clientForAdminAuth(auth)
     )
+
+    const acceptanceStorage =
+      options.acceptanceStorage ??
+      options.outboxStorage ??
+      (options.outboxFilePath
+        ? createFileOutboxStorage(`${options.outboxFilePath}.acceptance.json`)
+        : createMemoryOutboxStorage())
+    this.experienceAcceptance = new HindsightExperienceAcceptance({
+      client: this.client,
+      endpoint: options.adminConfig.endpoint,
+      resolveBankId: (botId) => this.effectiveBankId(botId),
+      storage: acceptanceStorage
+    })
   }
 
   private clientForAdminAuth(auth?: ClientAuthInput, botKey?: string): HindsightHttpClient {
@@ -252,7 +269,10 @@ export class HindsightMemoryProvider implements MemoryProvider {
       },
       { timeoutMs: input.timeoutMs }
     )
-    return buildRecallResult(bankId, res.results ?? [], input.maxItems, input.maxChars)
+    const visibleResults = (res.results ?? []).filter(
+      (item) => !(item.tags ?? []).includes(EXPERIENCE_WIP_TAG)
+    )
+    return buildRecallResult(bankId, visibleResults, input.maxItems, input.maxChars)
   }
 
   async write(
