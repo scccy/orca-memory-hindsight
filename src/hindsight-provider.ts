@@ -6,7 +6,17 @@ import {
   provisionBotBankKey
 } from './bank-scope.js'
 import { BotToolRelayScopeGuard } from './bot-key-relay.js'
-import { EXPERIENCE_WIP_TAG, HindsightExperienceAcceptance } from './experience-acceptance.js'
+import {
+  DEFAULT_EXPERIENCE_PROVIDER_ID,
+  EXPERIENCE_WIP_TAG,
+  HindsightExperienceAcceptance
+} from './experience-acceptance.js'
+import {
+  ExperienceMcpHttpServer,
+  type ExperienceMcpRelayOptions,
+  type UpstreamMcpOptions,
+  type RelayCredential
+} from './experience-mcp-server.js'
 import { HindsightHttpClient } from './hindsight-client.js'
 import {
   HindsightTurnOutbox,
@@ -69,6 +79,7 @@ export type HindsightProviderOptions = {
   acceptanceStorage?: HindsightOutboxStorage
   resolveProjectScopeBankId?: (input: { targetBotId: string; projectKey: string }) => string | undefined
   providerId?: string
+  relayMcp?: boolean | ExperienceMcpRelayOptions
 }
 
 export class HindsightMemoryProvider implements MemoryProvider {
@@ -77,12 +88,15 @@ export class HindsightMemoryProvider implements MemoryProvider {
   readonly sharedKnowledge: HindsightSharedKnowledge
   readonly relayGuard: BotToolRelayScopeGuard
   readonly experienceAcceptance: HindsightExperienceAcceptance
+  readonly providerId: string
+  readonly experienceMcpServer: ExperienceMcpHttpServer | null
 
   private readonly defaultAdminConfig: HindsightAdminConfig
   private readonly defaultReflectTimeoutMs: number
   private readonly botConfig: HindsightBotConfig
   private readonly fetchImpl?: typeof fetch
   private readonly outbox: HindsightTurnOutbox
+  private readonly relayMcpOptions?: ExperienceMcpRelayOptions
   private degradedState: { degraded: boolean; reason?: string } = { degraded: false }
 
   constructor(options: HindsightProviderOptions) {
@@ -90,9 +104,17 @@ export class HindsightMemoryProvider implements MemoryProvider {
     this.defaultReflectTimeoutMs = parseTimeoutMs(options.adminConfig.reflectTimeoutMs, 5000)
     this.botConfig = options.botConfig ?? {}
     this.fetchImpl = options.fetchImpl
+    this.providerId = options.providerId ?? DEFAULT_EXPERIENCE_PROVIDER_ID
+    this.relayMcpOptions =
+      options.relayMcp === true
+        ? {}
+        : typeof options.relayMcp === 'object'
+          ? options.relayMcp
+          : undefined
     this.outbox = new HindsightTurnOutbox({
       storage: options.outboxStorage,
-      filePath: options.outboxFilePath
+      filePath: options.outboxFilePath,
+      providerId: this.providerId
     })
     this.relayGuard = options.relayGuard ?? new BotToolRelayScopeGuard()
     const botKey = this.botConfig.botKey
@@ -120,13 +142,48 @@ export class HindsightMemoryProvider implements MemoryProvider {
     this.experienceAcceptance = new HindsightExperienceAcceptance({
       client: this.client,
       endpoint: options.adminConfig.endpoint,
-      ...(options.providerId !== undefined ? { providerId: options.providerId } : {}),
+      providerId: this.providerId,
       resolveBankId: (botId) => this.effectiveBankId(botId),
       ...(options.resolveProjectScopeBankId
         ? { resolveProjectScopeBankId: options.resolveProjectScopeBankId }
         : {}),
       storage: acceptanceStorage
     })
+    if (this.relayMcpOptions) {
+      const relayOptions = this.relayMcpOptions
+      const upstreamMcp: UpstreamMcpOptions | false =
+        relayOptions.upstreamMcp === false
+          ? false
+          : relayOptions.upstreamMcp ??
+            {
+              resolve: (input) => {
+                const { endpoint, adminToken } = resolveEndpointAndToken(
+                  this.defaultAdminConfig,
+                  this.defaultReflectTimeoutMs
+                )
+                if (!endpoint) {
+                  return undefined
+                }
+                const bankId = this.effectiveBankId(input.botId)
+                const botKey = this.botConfig.botKey
+                return {
+                  url: `${endpoint.replace(/\/+$/, '')}/mcp/${encodeURIComponent(bankId)}/`,
+                  headers: {
+                    ...(adminToken ? { authorization: `Bearer ${adminToken}` } : {}),
+                    ...(botKey ? { 'x-orca-bot-key': botKey } : {})
+                  }
+                }
+              },
+              ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {})
+            }
+      this.experienceMcpServer = new ExperienceMcpHttpServer({
+        ...relayOptions,
+        ...(upstreamMcp === false ? { upstreamMcp: false } : { upstreamMcp }),
+        acceptance: this.experienceAcceptance
+      })
+    } else {
+      this.experienceMcpServer = null
+    }
   }
 
   private clientForAdminAuth(auth?: ClientAuthInput, botKey?: string): HindsightHttpClient {
@@ -288,7 +345,9 @@ export class HindsightMemoryProvider implements MemoryProvider {
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     const client = this.clientForCall(input.auth, botKey)
     await client.ensureMemoryBank(bankId, `Orca Bot ${input.ctx.botId}`)
-    const { documentId, uri, payload } = buildWriteRetain(bankId, input)
+    const { documentId, uri, payload } = buildWriteRetain(bankId, input, {
+      providerId: this.providerId
+    })
     await client.retain(bankId, payload)
     return { ok: true, id: documentId, uri }
   }
@@ -336,6 +395,20 @@ export class HindsightMemoryProvider implements MemoryProvider {
     ctx: MemoryScopeContext,
     auth?: MemoryProviderResolvedAuth
   ): Promise<MemorySessionMcpConfig | null> {
+    if (this.experienceMcpServer) {
+      await this.experienceMcpServer.start()
+      const credential = this.experienceMcpServer.issueSessionCredential(ctx.sessionId, {
+        botId: ctx.botId,
+        ...(ctx.runId ? { runId: ctx.runId } : {}),
+        ...(ctx.dispatchId ? { dispatchId: ctx.dispatchId } : {})
+      })
+      return {
+        name: 'memory-hindsight',
+        transport: 'http',
+        url: this.experienceMcpServer.url,
+        headers: { [credential.headerName]: credential.headerValue }
+      }
+    }
     const { endpoint, adminToken } = resolveEndpointAndToken(
       this.defaultAdminConfig,
       this.defaultReflectTimeoutMs,
@@ -347,5 +420,25 @@ export class HindsightMemoryProvider implements MemoryProvider {
       botKey: resolveAuthBotKey(this.botConfig.botKey, auth),
       bankId: this.effectiveBankId(ctx.botId, auth)
     })
+  }
+
+  async startExperienceMcpServer(): Promise<ExperienceMcpHttpServer | null> {
+    if (!this.experienceMcpServer) {
+      return null
+    }
+    await this.experienceMcpServer.start()
+    return this.experienceMcpServer
+  }
+
+  async closeExperienceMcpServer(): Promise<void> {
+    await this.experienceMcpServer?.stop()
+  }
+
+  rotateSessionMcpCredential(sessionId: string): RelayCredential | null {
+    return this.experienceMcpServer?.rotateSessionCredential(sessionId) ?? null
+  }
+
+  revokeSessionMcpCredential(sessionId: string): boolean {
+    return this.experienceMcpServer?.revokeSessionCredential(sessionId) ?? false
   }
 }

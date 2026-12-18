@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BotToolRelayScopeGuard } from './bot-key-relay.js'
+import {
+  buildExperienceTags,
+  DEFAULT_EXPERIENCE_PROVIDER_ID,
+  experienceDocumentId,
+  type ExperienceOwnershipContext
+} from './experience-acceptance.js'
 import { HindsightHttpClient } from './hindsight-client.js'
 import type { HindsightRecallResultItem, HindsightRetainRequest } from './hindsight-types.js'
 import type {
@@ -124,9 +130,19 @@ export function resolveInjectMode(
 export function buildAfterTurnRetain(
   input: MemoryAfterTurnInput,
   content: string,
-  extractionRaw: unknown
+  extractionRaw: unknown,
+  ownershipOptions: { providerId?: string; bankId?: string } = {}
 ): HindsightRetainRequest {
   const extractionMode = parseExtractionMode(extractionRaw)
+  const ownership = ownershipForRetain(input.ctx, ownershipOptions.providerId)
+  const ownershipBankId = ownershipOptions.bankId
+  const dispatchScoped = ownership !== null && ownershipBankId !== undefined
+  const tags = dispatchScoped
+    ? buildExperienceTags({ ...ownership, bankId: ownershipBankId, scope: 'private' })
+    : resolveScopeTags(input.ctx)
+  const documentId = dispatchScoped
+    ? experienceDocumentId(ownership, `turn::${input.ctx.sessionId}::${input.turnId}`)
+    : `turn::${input.ctx.sessionId}::${input.turnId}`
   return {
     async: true,
     operation_id: randomUUID(),
@@ -134,15 +150,25 @@ export function buildAfterTurnRetain(
       {
         content,
         context: buildScopeSourceContext(input.ctx),
-        document_id: `turn::${input.ctx.sessionId}::${input.turnId}`,
-        tags: resolveScopeTags(input.ctx),
+        document_id: documentId,
+        tags,
         observation_scopes: 'per_tag',
         ...(extractionMode ? { strategy: extractionMode } : {}),
         metadata: {
           source: 'orca',
           botId: input.ctx.botId,
           outcome: input.outcome ?? 'completed',
-          ...(input.ctx.projectKey ? { projectKey: input.ctx.projectKey } : {})
+          ...(input.ctx.projectKey ? { projectKey: input.ctx.projectKey } : {}),
+          ...(dispatchScoped
+            ? {
+                providerId: ownership.providerId,
+                bankId: ownershipBankId,
+                scope: 'private',
+                runId: ownership.runId,
+                dispatchId: ownership.dispatchId,
+                ...(ownership.worktreeId ? { worktreeId: ownership.worktreeId } : {})
+              }
+            : {})
         }
       }
     ]
@@ -151,17 +177,23 @@ export function buildAfterTurnRetain(
 
 export function buildWriteRetain(
   bankId: string,
-  input: MemoryWriteInput
+  input: MemoryWriteInput,
+  ownershipOptions: { providerId?: string } = {}
 ): { documentId: string; uri: string; payload: HindsightRetainRequest } {
   const correctionTopic = parseCorrectionTopic(input.content)
   const topicSlug = correctionTopic ? correctionKey(correctionTopic) : undefined
-  const tags = resolveScopeTags(
-    input.ctx,
-    topicSlug ? ['correction', `correction:${topicSlug}`] : undefined
-  )
-  const documentId =
-    input.uri !== undefined
-      ? parseUriDocumentId(input.uri, bankId)
+  const ownership = ownershipForRetain(input.ctx, ownershipOptions.providerId)
+  const correctionTags = topicSlug ? ['correction', `correction:${topicSlug}`] : []
+  const tags = ownership
+    ? [...buildExperienceTags({ ...ownership, bankId, scope: 'private' }), ...correctionTags]
+    : resolveScopeTags(input.ctx, topicSlug ? correctionTags : undefined)
+  const documentId = input.uri !== undefined
+    ? parseUriDocumentId(input.uri, bankId)
+    : ownership
+      ? experienceDocumentId(
+          ownership,
+          topicSlug ? `correction::${topicSlug}` : randomUUID()
+        )
       : topicSlug
         ? `correction::${topicSlug}`
         : `note::${randomUUID()}`
@@ -185,13 +217,47 @@ export function buildWriteRetain(
             source: 'orca',
             botId: input.ctx.botId,
             ...(input.title ? { title: input.title } : {}),
-            ...(input.scope ? { scope: input.scope } : {}),
+            ...(input.scope
+              ? { scope: input.scope }
+              : ownership
+                ? { scope: 'private' }
+                : {}),
             ...(correctionTopic ? { correctionTopic, supersedes: topicSlug ?? '' } : {}),
+            ...(ownership
+              ? {
+                  providerId: ownership.providerId,
+                  bankId,
+                  runId: ownership.runId,
+                  dispatchId: ownership.dispatchId,
+                  ...(ownership.worktreeId ? { worktreeId: ownership.worktreeId } : {})
+                }
+              : {}),
             ...toStringMetadata(input.metadata)
           }
         }
       ]
     }
+  }
+}
+
+function ownershipForRetain(
+  ctx: MemoryScopeContext,
+  providerIdRaw: string | undefined
+): ExperienceOwnershipContext | null {
+  if (!ctx.runId || !ctx.dispatchId) {
+    return null
+  }
+  const providerId =
+    typeof providerIdRaw === 'string' && providerIdRaw.trim()
+      ? providerIdRaw.trim()
+      : DEFAULT_EXPERIENCE_PROVIDER_ID
+  return {
+    providerId,
+    targetBotId: ctx.botId,
+    ...(ctx.projectKey ? { projectKey: ctx.projectKey } : {}),
+    ...(ctx.worktreeId ? { worktreeId: ctx.worktreeId } : {}),
+    runId: ctx.runId,
+    dispatchId: ctx.dispatchId
   }
 }
 

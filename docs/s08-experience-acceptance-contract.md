@@ -1,7 +1,8 @@
 # S08 Plugin Host Contract Proposal — Experience Acceptance (AC21 / AC24)
 
-Status: **draft aligned with host wiring draft v1 and the host confirmation on original
-Provider/Bank/scope ownership fixation for alignment with the host (orca 二开)**.
+Status: **draft aligned with host wiring draft v1, the host confirmation on original
+Provider/Bank/scope ownership fixation, and the S08 HTTP MCP relay wiring pass for
+alignment with the host (orca 二开)**.
 Host field names and transport are **not frozen**. The plugin accepts a configurable
 field-name map through `createHostTrustedContextAdapter(...)`; `HOST_V1_FIELD_NAMES` /
 `createHostV1ContextAdapter()` is the preset for the v1 draft below. Swapping in another
@@ -30,6 +31,13 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
   Candidates, decisions, promotion state and the decision-right mode are plugin-owned.
 - Ordinary recall/sync paths are unaffected by acceptance-only requirements. Missing
   dispatch/caller fields reject only acceptance operations (`INVALID_HOST_CONTEXT`).
+- The plugin also exposes a **real loopback HTTP MCP relay entry**
+  (`ExperienceMcpHttpServer`, returned through `getSessionMcpConfig`) for host relay
+  forwarding via standard MCP `tools/list` and `tools/call`. The entry independently
+  verifies a host-relay credential before parsing any scope header or business request,
+  rejects direct/self-forged callers with zero business calls/Hindsight requests, and
+  keeps the host-only credential out of logs, upstream Hindsight calls and Worker config.
+  See §6.1.
 
 ## 2. Host v1 trusted context fields (flat)
 
@@ -69,8 +77,14 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
   - `'human'` mode: only `caller.kind === 'user'` may decide/promote; the Bot's proxy
     attempts (even with forged request/header identities) are rejected with
     `DECIDER_UNAUTHORIZED` and have no effect.
-  - `setMode` is user-only (`MODE_SWITCH_UNAUTHORIZED` for Bots, `CALLER_UNAUTHORIZED` for
-    workers). A mode switch never changes original ownership or permissions.
+  - `setMode` follows the current persisted mode:
+    - in `'bot'` mode only `caller.kind === 'bot' && caller.id === botId` may switch
+      (including to `'human'`); a user attempt is `MODE_SWITCH_UNAUTHORIZED` and a worker is
+      `CALLER_UNAUTHORIZED`;
+    - in `'human'` mode only `caller.kind === 'user'` may switch (including back to `'bot'`);
+      a Bot attempt is `MODE_SWITCH_UNAUTHORIZED` and a worker is `CALLER_UNAUTHORIZED`;
+    - every switch also requires bank write permission (`PERMISSION_DENIED` otherwise) and
+      never changes original ownership or permissions.
 
 ## 3. Original ownership and tag builder
 
@@ -141,7 +155,7 @@ request are ignored.
 | `{ "op": "decide", "documentId": "...", "decision": "accept" \| "reject" }` | Default mode: only `caller.kind === 'bot' && caller.id === botId`. Human mode: only `caller.kind === 'user'`. Requires bank write. | Persists the per-item decision; rejecting marks `promotion: "not_applicable"`; accepting marks `promotion: "pending"`. Does not promote. |
 | `{ "op": "promote" }` | Same reviewer authorization as `decide` (current mode) | Promotes **only** accepted candidates; idempotent retry via same operation. |
 | `{ "op": "getMode" }` | target Bot or user with bank read | Returns persisted mode. |
-| `{ "op": "setMode", "mode": "bot" \| "human" }` | Only `caller.kind === 'user'` with bank write | Persists mode. |
+| `{ "op": "setMode", "mode": "bot" \| "human" }` | Current `'bot'` mode: only target Bot with bank write. Current `'human'` mode: only a user with bank write. Worker always `CALLER_UNAUTHORIZED`. | Persists the plugin-owned mode; returns `MODE_SWITCH_UNAUTHORIZED` for wrong decider or `PERMISSION_DENIED` without bank write. |
 
 ## 5. Response shapes
 
@@ -308,7 +322,7 @@ failures in `promote` (or propagate as transport errors where no item result exi
 | `PERMISSION_DENIED` | 403 | Current effective permissions lack the required permission; also per-item promotion failure | `project_not_authorized` / `caller_not_allowed` |
 | `CALLER_UNAUTHORIZED` | 403 | Worker caller, or a Bot other than the target Bot | `worker_caller` / `caller_not_allowed` / `impersonation` |
 | `DECIDER_UNAUTHORIZED` | 403 | Wrong decider for current mode (e.g. Bot in human mode, user in default Bot mode, other Bot) | `caller_not_allowed` |
-| `MODE_SWITCH_UNAUTHORIZED` | 403 | Non-user attempted to switch mode | `caller_not_allowed` |
+| `MODE_SWITCH_UNAUTHORIZED` | 403 | Wrong decider for current mode attempted to switch mode (Bot in human mode, user in bot mode, other Bot) | `caller_not_allowed` |
 | `MODE_MISMATCH` | 409 | Optional trusted `reviewMode` hint disagrees with plugin-persisted mode | — |
 | `OWNERSHIP_MISMATCH` | 404 / 409 | Document is not a pending experience of this target provider + bank + bot + scope + project + worktree + run + dispatch (old run, other Provider/dispatch/worktree/project/bank, ordinary note, already promoted, one-sided worktree) | — |
 | `ALREADY_PROMOTED` | 409 | Attempt to change decision after promotion | — |
@@ -344,6 +358,100 @@ Sample plugin rejection:
   }
 }
 ```
+
+### 6.1 HTTP MCP relay entry (implemented draft, pending host item 132 confirmation)
+
+The plugin worker/provider can start a loopback HTTP MCP entry
+(`ExperienceMcpHttpServer`, exported from the package and wired through
+`HindsightMemoryProvider` / `createProviderFromHost`) and return it from
+`getSessionMcpConfig` when `relayMcp` is enabled. Defaults are configurable; host field
+names, header names/formats, MCP version and tool names are **not frozen**.
+
+- **Endpoint / config:** default bind `127.0.0.1` port `0` (ephemeral), path
+  `/mcp/experience`, URL `http://127.0.0.1:<port>/mcp/experience`. Non-loopback binding
+  is refused unless `allowNonLoopback` is explicitly set. Provider option
+  `relayMcp?: boolean | ExperienceMcpRelayOptions`; worker trusted settings:
+  `relayMcpEnabled` (default `true`), `relayMcpHost`, `relayMcpPort`, `relayMcpPath`,
+  `relayAuthHeader`, `relayAuthScheme` (`raw` default, or `bearer`), `relayBindSessionId`,
+  `relayBindDispatchId`, `relayScopeHeader`, `relayMirrorHeader`, `relayMirrorPolicy`.
+  Trusted `providerId` comes from `HindsightMemoryProviderOptions.providerId` or the
+  worker trusted setting `providerId` (default `'hindsight'`); it is never read from
+  host request/header/context.
+- **`getSessionMcpConfig` in relay mode:** lazily starts the entry and returns
+  `{ name: 'memory-hindsight', transport: 'http', url, headers: { '<relayHeader>': '<per-session token>' } }`.
+  The headers include **only** the host-relay credential; `adminToken` and
+  `x-orca-bot-key` are never returned to the host/Worker. With `relayMcp` disabled
+  (provider option or `relayMcpEnabled=false`), the legacy Hindsight MCP config
+  (`<endpoint>/mcp/<bank>/` with original auth headers) is preserved. `deactivate`
+  closes the active entry (old URL fails with connection error).
+- **MCP protocol:** POST JSON-RPC 2.0 over HTTP (Streamable HTTP JSON response, stateless)
+  supporting `initialize` (protocol versions `2025-06-18` default, `2025-03-26`,
+  `2024-11-05`), `notifications/initialized` (`202`), `ping`, `tools/list`, and
+  `tools/call`; unsupported methods return JSON-RPC `-32601`, malformed JSON `-32700`,
+  invalid request `-32600`, invalid params `-32602`, internal error `-32603`; GET/DELETE
+  return `405`.
+- **Relay authentication first:** default header `x-orca-memory-relay-token`, scheme
+  `raw` (configurable `bearer`), configurable `staticToken`, or per-session credentials
+  issued by `getSessionMcpConfig` (`issueSessionCredential`), rotated via
+  `provider.rotateSessionMcpCredential(sessionId)` and revoked via
+  `provider.revokeSessionMcpCredential(sessionId)`. Optional credential bindings to
+  session / Bot / run / dispatch reject scope/credential mismatches. Missing, wrong,
+  forged, rotated or revoked credentials return HTTP `401`/`403` before scope parsing,
+  `handleHostCall` or any Hindsight request; the credential is never logged, never
+  forwarded upstream, and never exposed to the Worker.
+- **Trusted scope headers (parsed only after relay auth):** main header
+  `x-orca-memory-scope` is flat v1 JSON (optional `decodeURIComponent` fallback); mirror
+  header `x-orca-memory-scope-mirror` (URI-encoded JSON) is decoded and compared only as
+  a cross-check; the main header is authoritative. `mirrorPolicy` is `if-present`
+  (default), `require`, or `ignore`; a missing required mirror or mismatched/invalid
+  mirror/main returns `INVALID_HOST_CONTEXT`. Missing caller, missing run/dispatch or
+  old dispatch contexts are rejected for acceptance tools at the entry before
+  `handleHostCall` (or via credential dispatch binding). Ordinary proxy tools may still
+  accept legacy caller-less context when permitted (§ below).
+- **Tools (`tools/list`) and strict calling:** five fixed provisional tools mapped to
+  `handleHostCall`:
+
+  | MCP tool | Arguments (strict whitelist) | Plugin request |
+  | --- | --- | --- |
+  | `experience.list` | `{}` | `{ "op": "list" }` |
+  | `experience.decide` | `{ "documentId": string, "decision": "accept" \| "reject" }` | `{ "op": "decide", documentId, decision }` |
+  | `experience.promote` | `{}` | `{ "op": "promote" }` |
+  | `experience.getMode` | `{}` | `{ "op": "getMode" }` |
+  | `experience.setMode` | `{ "mode": "bot" \| "human" }` | `{ "op": "setMode", mode }` |
+
+  Unknown tools, extra/unknown arguments (including any identity/dispatch/permission/
+  mode injection) are rejected with `INVALID_REQUEST` before `handleHostCall`. Each
+  `tools/call` returns
+  `{ content: [{ type: 'text', text: JSON.stringify(pluginResponse) }], structuredContent: pluginResponse, isError: !pluginResponse.ok }`
+  with plugin errors in `{ ok: false, error: { code, message, documentId? } }`.
+  `tools/list` validates a complete trusted scope at the entry without calling
+  `handleHostCall`; scope errors return JSON-RPC `-32602` with the plugin error code.
+- **Mode / authorization at entry:** Worker callers are rejected `CALLER_UNAUTHORIZED`
+  for all acceptance tools; other Bot `CALLER_UNAUTHORIZED`/`DECIDER_UNAUTHORIZED`
+  (depending on operation); missing bank permission `PERMISSION_DENIED`. Human-mode Bot
+  acceptance attempts are rejected inside the plugin with `DECIDER_UNAUTHORIZED` and
+  zero Hindsight requests/state change. `setMode` follows §4: bot mode main Bot only,
+  human mode user only; cannot be bypassed via parameters/headers.
+- **Original Hindsight tool pass-through:** when an upstream Hindsight MCP resolver is
+  configured (default in relay mode using original endpoint/adminToken/botKey),
+  `tools/list` appends upstream tools (e.g. `hindsight.recall`, `hindsight.retain`);
+  `tools/call` for non-acceptance tools resolves the bank from trusted scope `botId` and
+  forwards to `${endpoint}/mcp/<bank>/` with plugin-internal headers only. Incoming relay
+  credentials are never copied upstream. Proxy calls re-check trusted scope: other Bot
+  `CALLER_UNAUTHORIZED`; no bank permission `PERMISSION_DENIED`; with read-only
+  permissions only read-style tool names (`recall/reflect/list/search/query/get/read/
+  browse/pages`) are forwarded, write-style/unknown tools require bank write; bound
+  credentials must match scope. Legacy caller-less/permission-less scopes remain usable
+  for ordinary proxy tools. Worker callers may still use legal proxy read/write tools
+  with current permissions while all acceptance tools stay rejected. Upstream tool names
+  and read/write classification are provisional pending host alignment (§9).
+- **Retain ownership wiring:** `provider.write` and `provider.afterTurn` (via turn
+  outbox) now pass trusted `providerId` and bankId into the same ownership helper when
+  the trusted `MemoryScopeContext` carries `runId` + `dispatchId`: tags come from
+  `buildExperienceTags`, document IDs from `experienceDocumentId`, metadata includes
+  `providerId/bankId/scope/runId/dispatchId/worktreeId?`. Non-dispatch contexts keep the
+  exact legacy tags/document IDs (`note::`, `turn::<session>::<turn>`,
+  `['scope:private','project:...']`).
 
 ## 7. Storage and ownership assumptions
 
@@ -382,24 +490,36 @@ Sample plugin rejection:
    `HindsightExperienceAcceptance.handleHostCall(ctx, request, options?)` (via worker
    dispatch to `provider.experienceAcceptance`). Host does not pass review mode; plugin
    persisted mode is authoritative. Missing caller/run/dispatch rejects acceptance only.
-4. **Mode switch:** host calls `getMode` for UI state and `setMode` only for user-initiated
-   switches; Bot attempts stay rejected.
-5. **Review flow:** host calls `list` for the dispatch, shows per-item status, sends
+4. **HTTP MCP relay wiring (pending host item 132 final fields):** worker starts the
+   loopback entry (`relayMcpEnabled` default true) and returns its URL + per-session relay
+   credential from `getSessionMcpConfig` (legacy Hindsight config remains selectable via
+   `relayMcpEnabled=false`). Host relay obtains URL/header from `getSessionMcpConfig`,
+   authenticates the Worker itself, then injects the host-only relay credential and the
+   authoritative `x-orca-memory-scope` header (plus optional mirror). The Worker must
+   never receive the relay credential; rotate via `rotateSessionMcpCredential` and revoke
+   via `revokeSessionMcpCredential` on session end/revocation. Client uses standard MCP
+   `initialize` -> `tools/list` -> `tools/call`; only business arguments are sent.
+5. **Mode switch:** host calls `getMode` for UI state and `setMode` with current-mode
+   authorization: main Bot in bot mode may switch to human; authenticated user in human
+   mode may switch back to bot; Worker/other Bot/read-only rejected at entry and plugin.
+6. **Review flow:** host calls `list` for the dispatch, shows per-item status, sends
    `decide` per item, then `promote`; display `hasFailures`/per-item `promotionError` and
    expose retry (`promote` again). Treat success and failure per document; do not assume
    batch atomicity. Re-check current permissions and original ownership on retry.
-6. **Recall check:** after promotion, open a fresh session with no lineage history in the
+7. **Recall check:** after promotion, open a fresh session with no lineage history in the
    same Bot/project authorization scope, query the shared topic marker, and verify only
    accepted items are recalled. Check an unrelated marker/other Bot bank is not returned.
-7. **Isolation check:** snapshot project knowledge bank contents, document links and
+8. **Isolation check:** snapshot project knowledge bank contents, document links and
    shared documents before/after promotion; verify unchanged and no knowledge-bank
    mutation requests appear. Verify pending documents cannot be marked promoted.
-8. **Local isolated validation (already run):** from the plugin repo run
+9. **Local isolated validation (already run):** from the plugin repo run
    `npm run verify` (typecheck, build, all tests including
-   `src/s08-experience-acceptance.test.ts`) against mock host entry + mock Hindsight in
-   memory/temp storage, including host v1 samples and rejections. No real Hindsight,
-   OpenViking, credentials or user data.
-9. **Real integration validation (to be led by user):** run the same steps against a real
+   `src/s08-experience-acceptance.test.ts` and `src/s08-mcp-wiring.test.ts`) against mock
+   host relay + mock Hindsight in memory/temp storage, including host v1 samples,
+   relay-auth/scope rejections, upstream tool pass-through, real `write`/`afterTurn`
+   retain ownership, partial-failure retry and handler/deactivate lifecycle. No real
+   Hindsight, OpenViking, credentials or user data.
+10. **Real integration validation (to be led by user):** run the same steps against a real
    Hindsight instance using an isolated test Bot/bank with test markers; confirm document
    tag PATCH support and recall behavior, then repeat from a history-less session and
    verify project KB/link snapshots stay unchanged.
@@ -417,7 +537,18 @@ partial promotion failure and per-document retry, recovery from persisted origin
 ownership after temporary tags were removed (including state-write failure retry),
 idempotent retry without duplicate documents or visibility expansion, incomplete retain
 write blocking promotion, same worktree run isolation, history-less topic recall only
-accepted items, project knowledge bank/link snapshot unchanged.
+accepted items, project knowledge bank/link snapshot unchanged; **HTTP MCP relay wiring**
+(9 tests in `src/s08-mcp-wiring.test.ts`): `initialize`/`tools/list` exposes five
+acceptance tools + upstream pass-through, host-only `getSessionMcpConfig` headers and
+legacy config toggle, direct/missing/wrong/forged/rotated/revoked relay credentials zero
+side effects and token never reaches Hindsight, scope mirror match/mismatch/raw/omit
+policy, missing caller/worker/other-Bot/revoked/read-only/old-dispatch/missing-dispatch/
+extra-argument rejections with zero business calls or forwarding, `setMode`
+positive/negative rules, real `provider.write` + `provider.afterTurn` ownership →
+relay candidate list → decide → partial promote failure → restart/retry → history-less
+recall → project KB unchanged, Provider/Bank no-drift, upstream proxy permission
+rejections and Worker legal proxy read/write, worker wiring providerId/relay headers/
+deactivate close.
 
 **Not verified here:** real host (orca 二开) integration and final field names, real
 Hindsight service behavior/version compatibility, real OpenViking, real
@@ -425,3 +556,25 @@ authentication/credential flow, direct Hindsight MCP/reflect recall outside the 
 recall filter, **positive project-scope promotion against a real host-v1 Bot project
 Bank** (host v1 has no separate Bot project Bank naming/vendor scope tag; only the
 isolated hypothetical mapping path is tested), and cross-service end-to-end operation.
+
+**Host questions / pending confirmations (item 132):**
+
+1. Exact relay credential header name/format/scheme, issuance/rotation/revocation
+   delivery to the host relay, and whether credentials are bound to session/dispatch/run.
+2. Authoritative scope header encoding (`x-orca-memory-scope` raw JSON vs
+   `decodeURIComponent`) and mirror header name/policy (reject or ignore when absent/
+   mismatched).
+3. Final MCP protocol version and statelessness expectations, plus tool names/argument
+   schemas (`experience.*` provisional) and exact plugin-error-to-host error mapping.
+4. How `getSessionMcpConfig` should relate to the original Hindsight `/mcp` config (we
+   keep `relayMcpEnabled=false` as legacy toggle and proxy upstream tools in relay mode),
+   and whether Worker sessions use the relay proxy or the legacy Hindsight MCP config.
+5. Upstream proxy authorization policy: tool-name read/write classification is
+   provisional (conservative default requires bank write for unknown tools); confirm
+   exact Hindsight tool list/scopes.
+6. Retain host entry / metadata contract (if host later sends ownership metadata, extend
+   through the adapter; currently ownership is fixed from trusted context + Provider
+   config + resolved Bank + write scope).
+7. Whether user may switch mode while current mode is `bot` (we currently reject
+   `MODE_SWITCH_UNAUTHORIZED`, allowing only main Bot to switch bot→human and only user to
+   switch human→bot, per task requirement).

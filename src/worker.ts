@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto'
 import type { PluginWorkerOrcaApi } from './contracts/plugin-worker-api.js'
 import { BotToolRelayScopeGuard } from './bot-key-relay.js'
+import { DEFAULT_EXPERIENCE_PROVIDER_ID } from './experience-acceptance.js'
+import type {
+  ExperienceMcpRelayOptions,
+  MirrorScopePolicy,
+  RelayAuthOptions
+} from './experience-mcp-server.js'
 import { HindsightMemoryProvider } from './hindsight-provider.js'
 import type {
   ExtractionMode,
@@ -10,6 +16,11 @@ import type {
 } from './memory-provider-spi.js'
 
 const RELAY_SECRET_KEY = 'relaySigningSecret'
+
+export type CreateProviderFromHostOptions = {
+  providerId?: string
+  relayMcp?: boolean | ExperienceMcpRelayOptions
+}
 
 let activeProvider: HindsightMemoryProvider | null = null
 let registrationDisposable: { dispose(): void } | null = null
@@ -22,6 +33,33 @@ function parseAutoInjectMode(raw: unknown): HindsightInjectMode {
   return raw === 'pages' || raw === 'recall' || raw === 'off' || raw === 'manual' || raw === 'deep'
     ? raw
     : 'auto'
+}
+
+function nonEmptyString(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+}
+
+function parseBoolean(raw: unknown): boolean | undefined {
+  if (typeof raw === 'boolean') {
+    return raw
+  }
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase()
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+      return true
+    }
+    if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+      return false
+    }
+  }
+  return undefined
+}
+
+async function readSetting(
+  orca: Pick<PluginWorkerOrcaApi, 'settings'>,
+  key: string
+): Promise<unknown> {
+  return orca.settings.get(key).catch(() => undefined)
 }
 
 async function readSecretSafe(
@@ -88,18 +126,91 @@ async function loadBotConfig(
   }
 }
 
+async function loadTrustedProviderId(
+  orca: Pick<PluginWorkerOrcaApi, 'settings'>,
+  override: string | undefined
+): Promise<string> {
+  const explicit = nonEmptyString(override)
+  if (explicit) {
+    return explicit
+  }
+  const configured = nonEmptyString(await readSetting(orca, 'providerId'))
+  return configured ?? DEFAULT_EXPERIENCE_PROVIDER_ID
+}
+
+async function loadRelayMcpOptions(
+  orca: Pick<PluginWorkerOrcaApi, 'settings'>,
+  override: boolean | ExperienceMcpRelayOptions | undefined
+): Promise<boolean | ExperienceMcpRelayOptions> {
+  if (override !== undefined) {
+    return override
+  }
+  const enabled = parseBoolean(await readSetting(orca, 'relayMcpEnabled')) ?? true
+  if (!enabled) {
+    return false
+  }
+  const host = nonEmptyString(await readSetting(orca, 'relayMcpHost'))
+  const portRaw = await readSetting(orca, 'relayMcpPort')
+  const port =
+    typeof portRaw === 'number' && Number.isInteger(portRaw) && portRaw >= 0
+      ? portRaw
+      : typeof portRaw === 'string' && /^\d+$/.test(portRaw.trim())
+        ? Number(portRaw.trim())
+        : undefined
+  const path = nonEmptyString(await readSetting(orca, 'relayMcpPath'))
+  const headerName = nonEmptyString(await readSetting(orca, 'relayAuthHeader'))
+  const schemeRaw = nonEmptyString(await readSetting(orca, 'relayAuthScheme'))
+  const scheme = schemeRaw === 'bearer' || schemeRaw === 'raw' ? schemeRaw : undefined
+  const bindSessionId = parseBoolean(await readSetting(orca, 'relayBindSessionId'))
+  const bindDispatchId = parseBoolean(await readSetting(orca, 'relayBindDispatchId'))
+  const scopeHeaderName = nonEmptyString(await readSetting(orca, 'relayScopeHeader'))
+  const mirrorHeaderName = nonEmptyString(await readSetting(orca, 'relayMirrorHeader'))
+  const mirrorPolicyRaw = nonEmptyString(await readSetting(orca, 'relayMirrorPolicy'))
+  const mirrorPolicy: MirrorScopePolicy | undefined =
+    mirrorPolicyRaw === 'if-present' || mirrorPolicyRaw === 'require' || mirrorPolicyRaw === 'ignore'
+      ? mirrorPolicyRaw
+      : undefined
+  const relayAuth: RelayAuthOptions = {
+    ...(headerName ? { headerName } : {}),
+    ...(scheme ? { scheme } : {}),
+    ...(bindSessionId !== undefined ? { bindSessionId } : {}),
+    ...(bindDispatchId !== undefined ? { bindDispatchId } : {})
+  }
+  const options: ExperienceMcpRelayOptions = {
+    ...(host ? { host } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(path ? { path } : {}),
+    ...(Object.keys(relayAuth).length > 0 ? { relayAuth } : {}),
+    ...(scopeHeaderName || mirrorHeaderName || mirrorPolicy
+      ? {
+          scopeHeaders: {
+            ...(scopeHeaderName ? { headerName: scopeHeaderName } : {}),
+            ...(mirrorHeaderName ? { mirrorHeaderName } : {}),
+            ...(mirrorPolicy ? { mirrorPolicy } : {})
+          }
+        }
+      : {})
+  }
+  return options
+}
+
 export async function createProviderFromHost(
   orca: Pick<PluginWorkerOrcaApi, 'settings' | 'secrets'> &
-    Partial<Pick<PluginWorkerOrcaApi, 'storage'>>
+    Partial<Pick<PluginWorkerOrcaApi, 'storage'>>,
+  options: CreateProviderFromHostOptions = {}
 ): Promise<HindsightMemoryProvider> {
-  const [adminConfig, botConfig, relaySecret] = await Promise.all([
+  const [adminConfig, botConfig, relaySecret, providerId, relayMcp] = await Promise.all([
     loadAdminConfig(orca),
     loadBotConfig(orca),
-    readOrCreateRelaySecret(orca)
+    readOrCreateRelaySecret(orca),
+    loadTrustedProviderId(orca, options.providerId),
+    loadRelayMcpOptions(orca, options.relayMcp)
   ])
   return new HindsightMemoryProvider({
     adminConfig,
     botConfig,
+    providerId,
+    relayMcp,
     relayGuard: new BotToolRelayScopeGuard(relaySecret),
     ...(orca.storage ? { outboxStorage: orca.storage } : {})
   })
@@ -108,9 +219,15 @@ export async function createProviderFromHost(
 export default async function activate(
   orca: PluginWorkerOrcaApi
 ): Promise<HindsightMemoryProvider> {
+  const previous = activeProvider
   const provider = await createProviderFromHost(orca)
-  activeProvider = provider
+  await provider.startExperienceMcpServer()
   registrationDisposable?.dispose()
+  registrationDisposable = null
+  if (previous && previous !== provider) {
+    await previous.closeExperienceMcpServer()
+  }
+  activeProvider = provider
   registrationDisposable = orca.memoryProviders.register(provider)
   return provider
 }
@@ -118,7 +235,9 @@ export default async function activate(
 export async function deactivate(): Promise<void> {
   registrationDisposable?.dispose()
   registrationDisposable = null
+  const provider = activeProvider
   activeProvider = null
+  await provider?.closeExperienceMcpServer()
 }
 
 export function getActiveProvider(): HindsightMemoryProvider | null {

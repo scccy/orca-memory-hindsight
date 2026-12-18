@@ -1085,12 +1085,6 @@ export class HindsightExperienceAcceptance {
     ctx: HostTrustedContext,
     mode: AcceptanceMode
   ): Promise<ExperienceModeResult> {
-    if (ctx.caller.kind !== 'user') {
-      throw new ExperienceRejection(
-        'MODE_SWITCH_UNAUTHORIZED',
-        'Only the user may switch the experience review mode'
-      )
-    }
     if (!hasBankWritePermission(ctx.permissions)) {
       throw new ExperienceRejection(
         'PERMISSION_DENIED',
@@ -1101,6 +1095,19 @@ export class HindsightExperienceAcceptance {
     const store = await this.readStore()
     const key = this.namespaceKey(bankId, ctx.projectKey)
     const ns = this.namespaceFor(store, key, true)
+    if (ns.mode === 'bot') {
+      if (ctx.caller.kind !== 'bot' || ctx.caller.id !== ctx.targetBotId) {
+        throw new ExperienceRejection(
+          'MODE_SWITCH_UNAUTHORIZED',
+          'In Bot review mode only the dispatch-main Bot may switch the review mode'
+        )
+      }
+    } else if (ctx.caller.kind !== 'user') {
+      throw new ExperienceRejection(
+        'MODE_SWITCH_UNAUTHORIZED',
+        'In human review mode only the authenticated user may switch the review mode'
+      )
+    }
     ns.mode = mode
     await this.writeStore(store)
     return { ok: true, mode }

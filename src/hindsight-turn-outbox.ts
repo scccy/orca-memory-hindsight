@@ -23,6 +23,7 @@ export type HindsightTurnOutboxOptions = {
   storage?: HindsightOutboxStorage
   filePath?: string
   storageKey?: string
+  providerId?: string
 }
 
 type PendingTurnEntry = {
@@ -45,6 +46,7 @@ export class HindsightTurnOutbox {
   private readonly flushingByBank = new Map<string, Promise<void>>()
   private readonly storage: HindsightOutboxStorage | null
   private readonly storageKey: string
+  private readonly providerId?: string
   private loadedPromise: Promise<void> | null = null
   private persistChain: Promise<void> = Promise.resolve()
 
@@ -52,6 +54,7 @@ export class HindsightTurnOutbox {
     this.storage =
       options.storage ?? (options.filePath ? createFileOutboxStorage(options.filePath) : null)
     this.storageKey = options.storageKey ?? DEFAULT_OUTBOX_STORAGE_KEY
+    this.providerId = options.providerId
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -243,7 +246,15 @@ export class HindsightTurnOutbox {
         queue.turns.set(input.turnId, {
           turnId: input.turnId,
           botId: input.ctx.botId,
-          payload: buildAfterTurnRetain(input, content, input.auth?.adminConfig?.extractionMode)
+          payload: buildAfterTurnRetain(
+            input,
+            content,
+            input.auth?.adminConfig?.extractionMode,
+            {
+              bankId,
+              ...(this.providerId !== undefined ? { providerId: this.providerId } : {})
+            }
+          )
         })
       }
       await this.persist()

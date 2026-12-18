@@ -54,7 +54,18 @@ export class MockHindsightServer {
   >()
 
   readonly knowledgeBanks = new Map<string, StoredKnowledgeDoc[]>()
-  readonly requests: { method: string; path: string; body?: unknown }[] = []
+  readonly requests: {
+    method: string
+    path: string
+    body?: unknown
+    headers: Record<string, string>
+  }[] = []
+  readonly mcpRequests: {
+    method: string
+    path: string
+    body?: unknown
+    headers: Record<string, string>
+  }[] = []
 
   private ensureBankState(bankId: string) {
     let state = this.banks.get(bankId)
@@ -112,7 +123,17 @@ export class MockHindsightServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const parsedBody: unknown = bodyText ? JSON.parse(bodyText) : undefined
       const body = isRecordValue(parsedBody) ? parsedBody : undefined
-      this.requests.push({ method: req.method ?? 'GET', path: url.pathname, body })
+      const headers: Record<string, string> = {}
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string') {
+          headers[key.toLowerCase()] = value
+        } else if (Array.isArray(value)) {
+          headers[key.toLowerCase()] = value.join(', ')
+        }
+      }
+      if (!url.pathname.startsWith('/mcp/')) {
+        this.requests.push({ method: req.method ?? 'GET', path: url.pathname, body, headers })
+      }
 
       const send = (status: number, payload: unknown) => {
         res.statusCode = status
@@ -156,6 +177,15 @@ export class MockHindsightServer {
       }
       if (url.pathname.startsWith('/v1/default/banks/')) {
         return this.handleMemoryBank(req.method ?? 'GET', url, body, send)
+      }
+      if (url.pathname.startsWith('/mcp/')) {
+        this.mcpRequests.push({
+          method: req.method ?? 'GET',
+          path: url.pathname,
+          body: bodyWithId(parsedBody),
+          headers
+        })
+        return this.handleMcpRoute(url, parsedBody, send)
       }
       return send(404, { detail: 'Not Found' })
     })
@@ -402,4 +432,99 @@ export class MockHindsightServer {
 
     return send(404, { detail: 'Not Found' })
   }
+
+  private handleMcpRoute(
+    url: URL,
+    parsedBody: unknown,
+    send: (status: number, payload: unknown) => void
+  ): void {
+    const bankId = url.pathname.slice('/mcp/'.length).split('/')[0]
+    if (!isRecordValue(parsedBody)) {
+      return send(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+    }
+    const method = typeof parsedBody.method === 'string' ? parsedBody.method : ''
+    const id = parsedBody.id ?? null
+    if (method === 'initialize') {
+      return send(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'mock-hindsight-mcp', version: '1.0.0' }
+        }
+      })
+    }
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+      return send(202, {})
+    }
+    if (method === 'tools/list') {
+      return send(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: [
+            {
+              name: 'hindsight.recall',
+              description: 'Mock upstream Hindsight recall tool',
+              inputSchema: {
+                type: 'object',
+                properties: { query: { type: 'string' } },
+                additionalProperties: false
+              }
+            },
+            {
+              name: 'hindsight.retain',
+              description: 'Mock upstream Hindsight retain tool',
+              inputSchema: {
+                type: 'object',
+                properties: { content: { type: 'string' } },
+                additionalProperties: false
+              }
+            }
+          ]
+        }
+      })
+    }
+    if (method === 'tools/call') {
+      const params = isRecordValue(parsedBody.params) ? parsedBody.params : {}
+      const name = typeof params.name === 'string' ? params.name : ''
+      if (!name.startsWith('hindsight.')) {
+        return send(200, {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown upstream tool: ${name}` }
+        })
+      }
+      return send(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                upstream: true,
+                bankId: decodeURIComponent(bankId),
+                tool: name,
+                args: params.arguments ?? {}
+              })
+            }
+          ]
+        }
+      })
+    }
+    return send(200, {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    })
+  }
+}
+
+function bodyWithId(parsedBody: unknown): unknown {
+  if (!isRecordValue(parsedBody)) {
+    return parsedBody
+  }
+  return { ...parsedBody }
 }
