@@ -274,6 +274,10 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
       'delete_bank',
       'clear_memories',
       'update_bank',
+      'delete_document',
+      'invalidate_memory',
+      'update_memory',
+      'create_page',
       'reflect',
       'hindsight.recall',
       'hindsight.retain'
@@ -311,6 +315,9 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
       'sync_retain',
       'delete_bank',
       'clear_memories',
+      'update_memory',
+      'invalidate_memory',
+      'create_page',
       'hindsight.recall',
       'hindsight.retain'
     ]) {
@@ -415,6 +422,31 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
     expect(stored!.metadata.providerId).toBe(DEFAULT_EXPERIENCE_PROVIDER_ID)
     expect(stored!.metadata.runId).toBe(RUN)
     expect(stored!.metadata.dispatchId).toBe(DISPATCH)
+
+    const readOnlyScope = workerTrusted({
+      runId: 'R9',
+      dispatchId: 'D9',
+      permissions: {
+        ...HOST_V1_BOT_PERMISSIONS,
+        botPrivate: 'ro',
+        botProject: 'ro'
+      }
+    })
+    const readOnlyRelay = await createMockHostRelay(optInProvider, readOnlyScope)
+    const readOnlyNames = toolNames(await readOnlyRelay.listTools())
+    expect(readOnlyNames).not.toContain('sync_retain')
+    expect(readOnlyNames).not.toContain('retain')
+    const mcpBeforeReadOnly = server.mcpRequests.length
+    for (const toolName of ['sync_retain', 'retain']) {
+      expect(
+        toolErrorCode(
+          await readOnlyRelay.callTool(toolName, {
+            content: `${TOPIC} BING read-only denied`
+          })
+        )
+      ).toBe('PERMISSION_DENIED')
+    }
+    expect(server.mcpRequests.length).toBe(mcpBeforeReadOnly)
   })
 
   it('S08-CALLABLE upstream exposing only unprefixed recall/retain works for discovery, call and response', async () => {
@@ -472,6 +504,15 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
         expect(['recall', 'retain']).toContain(toolName)
       }
     }
+
+    const optInProvider = makeProvider({
+      relay: { allowSyncRetain: true }
+    })
+    const optInRelay = await createMockHostRelay(
+      optInProvider,
+      workerTrusted({ runId: 'R8', dispatchId: 'D8' })
+    )
+    expect(toolNames(await optInRelay.listTools())).toEqual(['recall', 'retain'])
   })
 
   it('S08-CALLABLE active Worker retain without afterTurn becomes a released main Bot candidate; forged/other dispatch/unauthorized stay out', async () => {
