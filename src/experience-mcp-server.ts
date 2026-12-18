@@ -439,6 +439,7 @@ export class ExperienceMcpHttpServer {
   private startPromise: Promise<string> | null = null
   private readonly sessionCredentials = new Map<string, StoredCredential>()
   private readonly revokedTokens = new Set<string>()
+  private readonly redactionSecrets = new Set<string>()
   private readonly scopeAdapter: HostTrustedContextAdapter
   private readonly mcpPath: string
 
@@ -449,6 +450,11 @@ export class ExperienceMcpHttpServer {
     this.toolOperations = (options.toolOperations ?? DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).map(
       (operation) => ({ ...operation })
     )
+    const staticToken = options.relayAuth?.staticToken
+    if (staticToken) {
+      this.rememberSecret(staticToken)
+      this.rememberSecret(`Bearer ${staticToken}`)
+    }
   }
 
   get url(): string {
@@ -610,10 +616,13 @@ export class ExperienceMcpHttpServer {
 
   private toPublicCredential(credential: StoredCredential): RelayCredential {
     const scheme = this.options.relayAuth?.scheme ?? DEFAULT_RELAY_AUTH_SCHEME
+    const headerValue = scheme === 'bearer' ? `Bearer ${credential.token}` : credential.token
+    this.rememberSecret(credential.token)
+    this.rememberSecret(headerValue)
     return {
       token: credential.token,
       headerName: this.relayHeaderName,
-      headerValue: scheme === 'bearer' ? `Bearer ${credential.token}` : credential.token,
+      headerValue,
       sessionId: credential.sessionId,
       issuedAt: credential.issuedAt,
       ...(credential.boundBotId !== undefined ? { boundBotId: credential.boundBotId } : {}),
@@ -825,19 +834,21 @@ export class ExperienceMcpHttpServer {
           tools.push(definition)
         }
       }
-      const upstreamTools = await this.fetchUpstreamTools(rawScope)
-      for (const tool of upstreamTools) {
-        if (typeof tool.name !== 'string' || ACCEPTANCE_TOOL_SET.has(tool.name)) {
-          continue
-        }
-        if (!this.toolOperations.some((operation) => operation.name === tool.name)) {
-          continue
-        }
-        if (this.upstreamToolAccessError(rawScope, tool.name)) {
-          continue
-        }
-        if (!tools.some((existing) => existing.name === tool.name)) {
-          tools.push(tool)
+      if (this.toolOperations.some((operation) => !ACCEPTANCE_TOOL_SET.has(operation.name))) {
+        const upstreamTools = await this.fetchUpstreamTools(rawScope)
+        for (const tool of upstreamTools) {
+          if (typeof tool.name !== 'string' || ACCEPTANCE_TOOL_SET.has(tool.name)) {
+            continue
+          }
+          if (!this.toolOperations.some((operation) => operation.name === tool.name)) {
+            continue
+          }
+          if (this.upstreamToolAccessError(rawScope, tool.name)) {
+            continue
+          }
+          if (!tools.some((existing) => existing.name === tool.name)) {
+            tools.push(tool)
+          }
         }
       }
     }
@@ -885,10 +896,38 @@ export class ExperienceMcpHttpServer {
   }
 
   private upstreamHeaders(target: UpstreamMcpTarget): Record<string, string> {
+    this.rememberUpstreamHeaders(target.headers)
     return {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
       ...(target.headers ?? {})
+    }
+  }
+
+  private rememberSecret(value: string | undefined): void {
+    if (typeof value !== 'string') {
+      return
+    }
+    const trimmed = value.trim()
+    if (trimmed.length >= 4) {
+      this.redactionSecrets.add(trimmed)
+    }
+    const bearer = /^Bearer\s+(.+)$/i.exec(trimmed)
+    if (bearer?.[1] && bearer[1].trim().length >= 4) {
+      this.redactionSecrets.add(bearer[1].trim())
+    }
+  }
+
+  private rememberUpstreamHeaders(headers: Record<string, string> | undefined): void {
+    if (!headers) {
+      return
+    }
+    for (const [name, value] of Object.entries(headers)) {
+      const normalized = name.toLowerCase()
+      if (normalized === 'content-type' || normalized === 'accept') {
+        continue
+      }
+      this.rememberSecret(value)
     }
   }
 
@@ -914,6 +953,13 @@ export class ExperienceMcpHttpServer {
     }
 
     if (ACCEPTANCE_TOOL_SET.has(name)) {
+      if (!this.toolOperations.some((operation) => operation.name === name)) {
+        this.sendToolFailure(res, id, {
+          code: 'UNSUPPORTED_OPERATION',
+          message: `Tool is not in the relay toolOperations whitelist: ${name}`
+        })
+        return
+      }
       await this.handleAcceptanceToolCall(req, auth, name as ExperienceMcpToolName, args, id, res)
       return
     }
@@ -1372,10 +1418,11 @@ export class ExperienceMcpHttpServer {
   }
 
   private sendToolResult(res: ServerResponse, id: RpcId, payload: unknown): void {
-    const ok = isRecord(payload) && payload.ok === true
+    const safePayload = this.redactPayload(payload)
+    const ok = isRecord(safePayload) && safePayload.ok === true
     this.sendJson(res, 200, rpcResultBody(id, {
-      content: [{ type: 'text', text: JSON.stringify(payload) }],
-      structuredContent: payload,
+      content: [{ type: 'text', text: JSON.stringify(safePayload) }],
+      structuredContent: safePayload,
       isError: !ok
     }))
   }
@@ -1405,6 +1452,37 @@ export class ExperienceMcpHttpServer {
     for (const [name, value] of Object.entries(extraHeaders)) {
       res.setHeader(name, value)
     }
-    res.end(JSON.stringify(payload))
+    res.end(JSON.stringify(this.redactPayload(payload)))
+  }
+
+  private redactPayload(value: unknown): unknown {
+    if (typeof value === 'string') {
+      return this.redactString(value)
+    }
+    if (Array.isArray(value)) {
+      return value.map((entry) => this.redactPayload(entry))
+    }
+    if (isRecord(value)) {
+      const redacted: Record<string, unknown> = {}
+      for (const [key, entry] of Object.entries(value)) {
+        redacted[key] = this.redactPayload(entry)
+      }
+      return redacted
+    }
+    return value
+  }
+
+  private redactString(value: string): string {
+    if (this.redactionSecrets.size === 0) {
+      return value
+    }
+    let result = value
+    const secrets = [...this.redactionSecrets].sort((a, b) => b.length - a.length)
+    for (const secret of secrets) {
+      if (secret !== '') {
+        result = result.split(secret).join('[REDACTED]')
+      }
+    }
+    return result
   }
 }

@@ -413,15 +413,36 @@ adaptable and are not frozen.
   MCP config (`<endpoint>/mcp/<bank>/` with original auth headers) is preserved.
 - **MCP protocol:** POST JSON-RPC 2.0 over HTTP (Streamable HTTP JSON response, stateless)
   supporting `initialize` (protocol versions `2025-06-18` default, `2025-03-26`,
-  `2024-11-05`), `notifications/initialized` (`202`), `ping`, `tools/list`, and
+  `2024-11-05`), `notifications/initialized` (`202` with an empty response body), `ping`, `tools/list`, and
   `tools/call`; unsupported methods return JSON-RPC `-32601`, malformed JSON `-32700`,
   invalid request `-32600`, invalid params `-32602`, internal error `-32603`; GET/DELETE
   return `405`. No pre-login handshake is required for independent tool tests.
+  `initialize` returns HTTP `200`; `notifications/initialized` returns HTTP `202` with an
+  empty body; `tools/list` is passthrough/merged after filtering; `tools/call` first
+  checks the `toolOperations` whitelist and scope/caller/permission checks before
+  invoking acceptance or proxying upstream.
   Success returns `{ content: [{ type: 'text', text: JSON.stringify(pluginResponse) }], structuredContent: pluginResponse, isError: false }`
   with consistent text/structuredContent; plugin business rejection returns
   `result.isError: true` with the original plugin error object
   `{ ok: false, error: { code, message, documentId? } }`; protocol errors use JSON-RPC
   error frames. Plugin business codes are not rewritten to host reasons.
+- **Config stability per binding:** `getSessionMcpConfig` is safe to call on every host
+  validate/recheck. For the same effective binding (same trusted session/Bot/run/
+  dispatch) repeated calls return exactly the same `url`, `headers` (including the same
+  relay credential) and the same complete `toolOperations` array in the same order, before
+  and after tool calls; the server does not re-bind a new port or rotate on each call.
+  Rotation/revocation happens only on explicit `rotateSessionMcpCredential`/
+  `revokeSessionMcpCredential`, binding change, or lifecycle destroy/deactivate
+  (`closeExperienceMcpServer`), which invalidates the old URL/credential. `transport` is
+  always `'http'` (never `'streamable-http'`). Only one memory server config is returned
+  per effective binding; old tools and the five `experience.*` tools share that entry.
+- **Response redaction:** normal content is not redacted, but every response body
+  (acceptance results, proxied Hindsight results, upstream error objects and plugin error
+  frames) is scrubbed by the plugin so it never contains the relay token, admin token,
+  Bot Key, or internal upstream header values (for example `authorization` bearer token,
+  `x-orca-bot-key`). Incoming relay credentials and untrusted headers are never copied to
+  the upstream request; upstream receives only the plugin-internal headers from its
+  trusted resolver.
 - **Relay authentication first:** default header `authorization: Bearer <token>`
   (configurable header/scheme/`staticToken`). The plugin generates an independent
   high-entropy temporary credential per instance/binding (issued by
@@ -451,8 +472,11 @@ adaptable and are not frozen.
   `toolOperations?: Array<{ name: string; access: 'read' | 'write'; scope?: 'botPrivate' | 'botProject' | 'projectShared' | 'sessionScratch' }>`.
   `MemorySessionMcpConfigSchema` preserves it (omitted in a host config means only
   recall/write per host contract; explicit `[]` allows no tools; changing the list
-  invalidates existing auth). The plugin's `getSessionMcpConfig` always emits the
-  complete list; default entries:
+  invalidates existing auth). It is enforced at runtime on **both** `tools/list` and
+  `tools/call`: an unlisted tool is neither listed nor callable (`UNSUPPORTED_OPERATION`,
+  zero `handleHostCall`/Hindsight side effects); a subset whitelist exposes/calls only
+  those entries; explicit `[]` exposes/calls no tools. The plugin's
+  `getSessionMcpConfig` always emits the complete list; default entries:
 
   | Tool operation | Access | Scope |
   | --- | --- | --- |
@@ -466,6 +490,33 @@ adaptable and are not frozen.
 
   Old Hindsight tool names are provisional (`hindsight.recall`/`hindsight.retain`); the
   upstream resolver's discovered tool list is merged and filtered by this whitelist.
+
+#### 6.1.1 Tool and permission mapping table (host comparison)
+
+`access`/`scope` are the `toolOperations` values the plugin emits by default. The
+"basis" column records why a tool is classified read or write and which plugin checks
+guard it in addition to the relay credential and scope-header binding checks. Old tool
+names are discovered from the upstream Hindsight MCP server and must also be present in
+`toolOperations`; unknown old tools are not exposed or callable by default.
+
+| Tool | `{name, access, scope}` | Arguments | Read/write basis | Caller / permission / mode guard |
+| --- | --- | --- | --- | --- |
+| `experience.list` | `{name:'experience.list', access:'read', scope:'botPrivate'}` | `{}` strict | Read-only: enumerates candidates from Hindsight document listing; no state or tag mutation. | Worker rejected `CALLER_UNAUTHORIZED`; caller must be user or dispatch-main Bot; bank read permission (`botPrivate !== 'none'` or `botProject !== 'none'`); optional reviewMode hint consistency; each item must match fixed ownership (Provider/Bot/Bank/scope/project?/worktree?/run/dispatch). |
+| `experience.getMode` | `{name:'experience.getMode', access:'read', scope:'botPrivate'}` | `{}` strict | Read-only: reads persisted plugin mode. | Same read guard as `experience.list`; no Hindsight document mutation. |
+| `experience.decide` | `{name:'experience.decide', access:'write', scope:'botPrivate'}` | `{documentId:string, decision:'accept'\|'reject'}` strict | Write: persists per-document decision in plugin storage (no Hindsight PATCH until promotion). | Worker rejected; bank write permission (`botPrivate` or `botProject` `rw`); reviewer must be dispatch-main Bot in `bot` mode or authenticated user in `human` mode; candidate must pass fresh ownership check (`OWNERSHIP_MISMATCH` otherwise); promoted decisions cannot be changed (`ALREADY_PROMOTED`). |
+| `experience.promote` | `{name:'experience.promote', access:'write', scope:'botPrivate'}` | `{}` strict | Write: for each accepted complete document calls Hindsight PATCH to remove temporary tags; persists per-document promotion result. | Worker rejected; reviewer authorization as above; private-scope candidates require `botPrivate === 'rw'` (not substitutable by `botProject`); project-scope candidates require a trusted mapping plus `botProject === 'rw'`; original ownership and current permissions rechecked per item/retry; pending write blocked (`WRITE_INCOMPLETE`); never writes retain/KB/links/ACL. |
+| `experience.setMode` | `{name:'experience.setMode', access:'write', scope:'botPrivate'}` | `{mode:'bot'\|'human'}` strict | Write: persists plugin-owned review mode. | Worker rejected; **only** an authenticated user (`caller.kind === 'user'`) with bank write permission **and** independent trusted `modeSwitch` configuration permission (`allowedUserIds`/`allowAllUsers`, disabled by default); Bot (including dispatch-main Bot) and Worker always rejected; not satisfied by `user + botPrivate=rw` alone. |
+| `hindsight.recall` | `{name:'hindsight.recall', access:'read', scope:'botPrivate'}` (provisional old tool name) | Pass-through to upstream tool schema | Read: upstream Hindsight recall-style tool; no plugin-side state mutation. | Must be in `toolOperations`; scope header + credential binding valid; other Bot rejected `CALLER_UNAUTHORIZED`; authenticated user denied generic upstream tools by default (`CALLER_UNAUTHORIZED` unless `allowUserUpstreamProxyTools:true`); Worker/dispatch-main Bot allowed with bank read permission (`botPrivate !== 'none'` or `botProject !== 'none'`); legacy caller-less compatibility scope may use it for ordinary recall. Forwarded with plugin-internal upstream headers only; relay token never forwarded. |
+| `hindsight.retain` | `{name:'hindsight.retain', access:'write', scope:'botPrivate'}` (provisional old tool name) | Pass-through to upstream tool schema | Write: upstream Hindsight retain-style tool; plugin forwards the call. | Must be in `toolOperations`; same caller rules as `hindsight.recall`; requires bank write permission (`botPrivate === 'rw'` or `botProject === 'rw'`); user callers denied by default; legacy caller-less compatibility scope may use it; upstream receives only trusted internal headers. Active MCP writes receive `x-orca-memory-scope`; exact upstream Hindsight tool argument wrapping/ownership injection is a pending host/real-Hindsight confirmation (see §9). |
+
+Explicit whitelists: default seven operations above (`experience.*` in order `list`,
+`getMode`, `decide`, `promote`, `setMode`, then `hindsight.recall`, `hindsight.retain`);
+an explicitly configured subset is enforced on both listing and calls; `[]` allows no
+tools. Missing `toolOperations` in a host consumer means only recall/write semantics per
+host contract; the plugin's own config always includes the full list. Upstream tool
+names/marks are provisional until real Hindsight MCP discovery is confirmed; any
+additional discovered tool must be added to `toolOperations` before it can be listed or
+called.
 - **Tools (`tools/list`) filtered by effective scope and `tools/call` recheck:** five
   provisional acceptance tools mapped to `handleHostCall`:
 
@@ -517,9 +568,16 @@ adaptable and are not frozen.
   `buildExperienceTags`, document IDs from `experienceDocumentId`, metadata includes
   `providerId/bankId/scope/runId/dispatchId/worktreeId?`. Non-dispatch contexts keep the
   exact legacy tags/document IDs (`note::`, `turn::<session>::<turn>`,
-  `['scope:private','project:...']`). The host does not send vendor retain commands,
-  Bank names or tags; exact Worker write-argument wrapping remains pending host
-  confirmation (§9).
+  `['scope:private','project:...']`). A native migration `provider.write` receives a
+  context with no caller/dispatch fields and therefore stays on the legacy path; it must
+  not be treated as Worker dispatch ownership. `provider.afterTurn` with a trusted
+  dispatch context and `auth.botConfig.memoryBankId` writes fixed ownership to the
+  resolved custom Bank (`bank:<customBank>`) while preserving auth botConfig handling.
+  Human/manual sessions never auto-write; recall/beforeTurn only reads. Active MCP write
+  calls carry `x-orca-memory-scope` consistent with the same-session `afterTurn` context.
+  The host does not send vendor retain commands, Bank names or tags; exact Worker
+  write-argument wrapping (including proxy old-tool ownership injection) remains pending
+  host confirmation (§9).
 
 ## 7. Storage and ownership assumptions
 
@@ -594,12 +652,15 @@ adaptable and are not frozen.
 9. **Local isolated validation (already run):** from the plugin repo run
    `npm run verify` (typecheck, build, all tests including
    `src/s08-experience-acceptance.test.ts`, `src/s08-mcp-wiring.test.ts` and
-   `src/s08-host-contract.test.ts`) against mock host relay + mock Hindsight in
+   `src/s08-host-contract.test.ts`, `src/s08-v4-contract.test.ts`) against mock host relay + mock Hindsight in
    memory/temp storage, including host v1 samples, relay-auth/scope/mirror rejections,
    `toolOperations` filtering, mode-switch policy, single-dispatch grant boundary,
    upstream tool pass-through, real `write`/`afterTurn` retain ownership, partial-failure
-   retry and handler/deactivate lifecycle. No real Hindsight, OpenViking, credentials or
-   user data.
+   retry, stable repeated config/credential/toolOperations, `initialize` 200 and
+   `notifications/initialized` 202 empty body, proxy/error response secret redaction,
+   explicit/subset `toolOperations` runtime whitelist, native migration legacy write vs
+   dispatch `afterTurn` + `auth.botConfig` ownership, and handler/deactivate lifecycle.
+   No real Hindsight, OpenViking, credentials or user data.
 10. **Real integration validation (to be led by user):** run the same steps against a real
    Hindsight instance using an isolated test Bot/bank with test markers; confirm document
    tag PATCH support and recall behavior, then repeat from a history-less session and
@@ -643,7 +704,20 @@ scope/mirror/worker/old-dispatch rejection with zero business calls or forwardin
 → relay list → decide → partial promote failure → restart/retry → history-less recall →
 project KB unchanged, Provider/Bank no-drift, upstream proxy permission rejections and
 Worker legal proxy read/write, worker wiring providerId/relay headers/deactivate close.
-Total local suite: **5 files, 46 tests passed** (`npm run verify`, exit 0).
+**Host contract v4 follow-up** (3 tests in `src/s08-v4-contract.test.ts`): same-binding
+repeated `getSessionMcpConfig` stability (identical URL, `authorization: Bearer` relay
+credential and ordered complete 7-entry `toolOperations` table before/after calls),
+`transport: 'http'`, explicit rotation changes credential while reusing the URL and
+table, explicit `[]` and subset `toolOperations` runtime enforcement on listing and calls
+with zero side effects; `initialize` HTTP 200 and `notifications/initialized` HTTP 202
+empty body; upstream proxy success/error/HTTP-401 response secret redaction (relay token,
+admin token, Bot Key and internal upstream header values scrubbed while normal content is
+preserved and the relay token is never sent upstream); and write-path separation (native
+migration `provider.write` without dispatch fields uses the legacy `note::` path/tags and
+is not a candidate, while `provider.afterTurn` with trusted dispatch context and
+`auth.botConfig.memoryBankId` writes fixed ownership to the custom Bank; manual recall
+does not auto-write). Total local suite: **6 files, 49 tests passed** (`npm run verify`,
+exit 0).
 
 **Not verified here:** real host (orca 二开) integration and final field names, real
 host relay actual passthrough/single-dispatch grant enforcement and actual
@@ -654,7 +728,9 @@ host real path currently has no human private-bank authorization source and priv
 calls stay 403; only the isolated mock grant is exercised here); direct Hindsight
 MCP/reflect recall outside the plugin recall filter; **positive project-scope promotion
 against a real host-v1 Bot project Bank** (only the isolated hypothetical mapping path
-is tested); and cross-service end-to-end operation.
+is tested); active MCP proxied old-tool write argument wrapping and ownership injection
+in the real host/Hindsight tool schema; real plugin installation/enabling/host restart;
+and cross-service end-to-end operation.
 
 **Host questions / remaining confirmations:**
 
@@ -681,3 +757,20 @@ is tested); and cross-service end-to-end operation.
    `modeSwitchAllowAllUsers`); real host private calls are currently expected to stay 403.
 7. Retain host entry / metadata contract for the active MCP write path (exact Worker
    argument wrap and whether host later sends ownership metadata through the adapter).
+
+## 10. Local delivery boundary (v4)
+
+- **Local version/source:** `/Volumes/project/github/orca-memory-hindsight` on `main`;
+  the latest local commit includes this v4 follow-up (see worker report for commit SHA).
+- **Remote Git URL:** `https://github.com/scccy/orca-memory-hindsight.git` — new commits
+  are **not pushed**; the remote does not contain these changes.
+- **Delivery boundary:** no plugin install, no host restart, no enabling the plugin, no
+  user-configuration changes, no push/merge, and no real services/credentials/user
+  data/OpenViking/Jira changes were performed. Validation is local and isolated with mock
+  host relay + mock Hindsight only.
+- **Acceptance materials:** local commit and changed files, red→green→regression command
+  logs, the tool/permission mapping table in §6.1.1, config-stability/status/redaction/
+  write-path evidence, and the unverified list/host questions in §9.
+- **Integration:** follow §8; after user approval, install from the local source, then
+  repeat the same examples against a real host + Hindsight test Bot/bank and verify the
+  project knowledge base and document/link snapshots remain unchanged.
