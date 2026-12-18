@@ -269,7 +269,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(relayHeaderValue).toMatch(/^Bearer [A-Za-z0-9_-]{32,}$/)
     expect(relayHeaderValue).not.toContain(ADMIN_TOKEN)
     expect(relay.config.headers?.['x-orca-bot-key']).toBeUndefined()
-    expect(relay.config.toolOperations).toHaveLength(42)
+    expect(relay.config.toolOperations).toHaveLength(7)
 
     const init = await relay.initialize()
     expect(init.status).toBe(200)

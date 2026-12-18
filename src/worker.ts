@@ -220,6 +220,8 @@ async function loadRelayMcpOptions(
   const bindDispatchId = parseBoolean(await readSetting(orca, 'relayBindDispatchId'))
   const scopeHeaderName = nonEmptyString(await readSetting(orca, 'relayScopeHeader'))
   const mirrorPolicyRaw = nonEmptyString(await readSetting(orca, 'relayMirrorPolicy'))
+  const allowSyncRetain = parseBoolean(await readSetting(orca, 'relayAllowSyncRetain'))
+  const allowManagementTools = parseBoolean(await readSetting(orca, 'relayAllowManagementTools'))
   const mirrorPolicy: MirrorScopePolicy | undefined =
     mirrorPolicyRaw === 'if-present' || mirrorPolicyRaw === 'require' || mirrorPolicyRaw === 'ignore'
       ? mirrorPolicyRaw
@@ -235,6 +237,8 @@ async function loadRelayMcpOptions(
     ...(port !== undefined ? { port } : {}),
     ...(path ? { path } : {}),
     ...(Object.keys(relayAuth).length > 0 ? { relayAuth } : {}),
+    ...(allowSyncRetain !== undefined ? { allowSyncRetain } : {}),
+    ...(allowManagementTools !== undefined ? { allowManagementTools } : {}),
     ...(scopeHeaderName || mirrorPolicy
       ? {
           scopeHeaders: {

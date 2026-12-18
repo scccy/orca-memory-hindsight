@@ -149,12 +149,35 @@ const HINDSIGHT_SINGLE_BANK_READ_TOOLS = new Set<string>([
   'get_page'
 ])
 
-export const DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] =
-  HINDSIGHT_SINGLE_BANK_TOOL_NAMES.map((name) => ({
-    name,
-    access: HINDSIGHT_SINGLE_BANK_READ_TOOLS.has(name) ? 'read' : 'write',
-    scope: 'botPrivate'
-  }))
+export const HINDSIGHT_MANAGEMENT_TOOL_NAMES = [
+  'update_bank',
+  'delete_bank',
+  'clear_memories',
+  'clear_mental_model',
+  'delete_mental_model',
+  'delete_directive',
+  'delete_document',
+  'invalidate_memory',
+  'delete_page_node',
+  'cancel_operation'
+] as const
+
+const HINDSIGHT_MANAGEMENT_TOOL_SET = new Set<string>(HINDSIGHT_MANAGEMENT_TOOL_NAMES)
+
+export function isHindsightManagementTool(name: string): boolean {
+  return HINDSIGHT_MANAGEMENT_TOOL_SET.has(name)
+}
+
+/**
+ * The upstream Hindsight server discovers a catalog of single-bank tools, but
+ * discovery is not authorization. The default callable table only opens
+ * `recall` (read) and `retain` (write); other catalog tools require explicit
+ * trusted configuration and category gates.
+ */
+export const DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
+  { name: 'recall', access: 'read', scope: 'botPrivate' },
+  { name: 'retain', access: 'write', scope: 'botPrivate' }
+]
 
 export const DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
   ...EXPERIENCE_MCP_TOOL_OPERATIONS,
@@ -222,6 +245,8 @@ export type ExperienceMcpRelayOptions = {
   fetchImpl?: typeof fetch
   toolOperations?: MemorySessionMcpToolOperation[]
   allowUserUpstreamProxyTools?: boolean
+  allowSyncRetain?: boolean
+  allowManagementTools?: boolean
   providerId?: string
   resolveBankId?: (botId: string) => string
 }
@@ -560,9 +585,7 @@ export class ExperienceMcpHttpServer {
     this.options = options
     this.scopeAdapter = options.scopeAdapter ?? createHostV1ContextAdapter()
     this.mcpPath = normalizePath(options.path)
-    this.toolOperations = (options.toolOperations ?? DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).map(
-      (operation) => ({ ...operation })
-    )
+    this.toolOperations = this.resolveToolOperations(options)
     this.providerId = (options.providerId ?? DEFAULT_EXPERIENCE_PROVIDER_ID).trim()
     if (this.providerId === '') {
       throw new Error('Experience MCP relay providerId must be non-empty')
@@ -581,6 +604,62 @@ export class ExperienceMcpHttpServer {
 
   getToolOperations(): MemorySessionMcpToolOperation[] {
     return this.toolOperations.map((operation) => ({ ...operation }))
+  }
+
+  private resolveToolOperations(
+    options: ExperienceMcpHttpServerOptions
+  ): MemorySessionMcpToolOperation[] {
+    const knownCatalog = new Set<string>(HINDSIGHT_SINGLE_BANK_TOOL_NAMES)
+    const resolved: MemorySessionMcpToolOperation[] = []
+    const seen = new Set<string>()
+    const add = (operation: MemorySessionMcpToolOperation): void => {
+      if (seen.has(operation.name)) {
+        return
+      }
+      if (ACCEPTANCE_TOOL_SET.has(operation.name)) {
+        const acceptance = EXPERIENCE_MCP_TOOL_OPERATIONS.find(
+          (entry) => entry.name === operation.name
+        )
+        if (!acceptance) {
+          return
+        }
+        seen.add(operation.name)
+        resolved.push({ ...acceptance })
+        return
+      }
+      if (!knownCatalog.has(operation.name)) {
+        return
+      }
+      if (operation.scope !== undefined && operation.scope !== 'botPrivate') {
+        return
+      }
+      if (operation.name === 'sync_retain' && options.allowSyncRetain !== true) {
+        return
+      }
+      if (isHindsightManagementTool(operation.name) && options.allowManagementTools !== true) {
+        return
+      }
+      seen.add(operation.name)
+      resolved.push({
+        name: operation.name,
+        access: operation.access === 'read' ? 'read' : 'write',
+        scope: 'botPrivate'
+      })
+    }
+
+    const configured =
+      options.toolOperations === undefined
+        ? [
+            ...DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS,
+            ...(options.allowSyncRetain === true
+              ? [{ name: 'sync_retain', access: 'write' as const, scope: 'botPrivate' as const }]
+              : [])
+          ]
+        : options.toolOperations
+    for (const operation of configured) {
+      add(operation)
+    }
+    return resolved
   }
 
   get relayHeaderName(): string {
@@ -1222,6 +1301,22 @@ export class ExperienceMcpHttpServer {
       this.sendToolFailure(res, id, accessError)
       return
     }
+    const rawArgs = params.arguments
+    const requestedBankId =
+      isRecord(rawArgs) &&
+      (typeof rawArgs.bank_id === 'string'
+        ? rawArgs.bank_id
+        : typeof rawArgs.bankId === 'string'
+          ? rawArgs.bankId
+          : undefined)
+    const targetBankId = this.resolveBankId(botId)
+    if (requestedBankId !== undefined && requestedBankId !== targetBankId) {
+      this.sendToolFailure(res, id, {
+        code: 'PERMISSION_DENIED',
+        message: 'Cross-bank upstream tool calls are not allowed for this relay binding'
+      })
+      return
+    }
     let forwardParams = params
     if (name === 'retain' || name === 'sync_retain') {
       const prepared = this.prepareOwnedRetainParams(rawScope, name, params)
@@ -1481,6 +1576,18 @@ export class ExperienceMcpHttpServer {
       return {
         code: 'UNSUPPORTED_OPERATION',
         message: `Tool is not in the relay toolOperations whitelist: ${name}`
+      }
+    }
+    if (name === 'sync_retain' && this.options.allowSyncRetain !== true) {
+      return {
+        code: 'UNSUPPORTED_OPERATION',
+        message: 'sync_retain requires explicit trusted relay configuration'
+      }
+    }
+    if (isHindsightManagementTool(name) && this.options.allowManagementTools !== true) {
+      return {
+        code: 'UNSUPPORTED_OPERATION',
+        message: `Management tool is disabled for this relay binding: ${name}`
       }
     }
     const fieldNames = this.scopeAdapter.fieldNames

@@ -65,6 +65,11 @@ export type MockHindsightBehavior = {
   bankConfigApiEnabled: boolean
   deferAsyncRetain: boolean
   failDocumentTagPatchForDocIds: Set<string>
+  /**
+   * Optional restricted upstream MCP catalog. Undefined exposes all 37
+   * single-bank Hindsight tools; tests can restrict it to e.g. recall/retain.
+   */
+  mcpToolsCatalog?: string[]
 }
 
 export class MockHindsightServer {
@@ -500,11 +505,12 @@ export class MockHindsightServer {
       return send(202, {})
     }
     if (method === 'tools/list') {
+      const catalog = this.behavior.mcpToolsCatalog ?? MOCK_HINDSIGHT_MCP_TOOLS
       return send(200, {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: MOCK_HINDSIGHT_MCP_TOOLS.map((name) => ({
+          tools: catalog.map((name) => ({
             name,
             description: `Mock upstream Hindsight ${name} tool`,
             inputSchema:
@@ -544,7 +550,8 @@ export class MockHindsightServer {
     if (method === 'tools/call') {
       const params = isRecordValue(parsedBody.params) ? parsedBody.params : {}
       const name = typeof params.name === 'string' ? params.name : ''
-      if (!(MOCK_HINDSIGHT_MCP_TOOLS as readonly string[]).includes(name)) {
+      const catalog = this.behavior.mcpToolsCatalog ?? MOCK_HINDSIGHT_MCP_TOOLS
+      if (!(catalog as readonly string[]).includes(name)) {
         return send(200, {
           jsonrpc: '2.0',
           id,

@@ -279,7 +279,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
       unknown
     >[]
     expect(operations).toEqual(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS)
-    expect(operations).toHaveLength(42)
+    expect(operations).toHaveLength(7)
     expect(operations).toEqual(
       expect.arrayContaining([
         { name: 'experience.list', access: 'read', scope: 'botPrivate' },

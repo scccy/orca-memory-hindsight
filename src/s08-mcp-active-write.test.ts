@@ -9,7 +9,8 @@ import {
 import {
   DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS,
   DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS,
-  DEFAULT_RELAY_AUTH_HEADER
+  DEFAULT_RELAY_AUTH_HEADER,
+  HINDSIGHT_SINGLE_BANK_TOOL_NAMES
 } from './experience-mcp-server.js'
 import { HindsightMemoryProvider } from './hindsight-provider.js'
 import { createMemoryOutboxStorage } from './hindsight-outbox-storage.js'
@@ -263,20 +264,27 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     await server.stop()
   })
 
-  it('S08-ACTIVE-WRITE real tool names and full permission table replace provisional prefixed names', () => {
+  it('S08-ACTIVE-WRITE real unprefixed tool catalog and default callable table replace provisional prefixed names', () => {
+    const catalog = [...HINDSIGHT_SINGLE_BANK_TOOL_NAMES]
+    expect(catalog).toHaveLength(37)
+    expect(catalog.sort()).toEqual(Object.keys(EXPECTED_HINDSIGHT_TOOL_ACCESS).sort())
+    for (const name of catalog) {
+      expect(name.startsWith('hindsight.')).toBe(false)
+    }
     const hindsightOps = DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS.map((operation) => ({
       ...operation
     }))
-    expect(hindsightOps).toHaveLength(37)
+    expect(hindsightOps).toHaveLength(2)
     for (const operation of hindsightOps) {
       expect(operation.name.startsWith('hindsight.')).toBe(false)
       expect(operation.scope).toBe('botPrivate')
       expect(operation.access).toBe(EXPECTED_HINDSIGHT_TOOL_ACCESS[operation.name])
     }
-    expect(hindsightOps.map((operation) => operation.name).sort()).toEqual(
-      Object.keys(EXPECTED_HINDSIGHT_TOOL_ACCESS).sort()
-    )
-    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(42)
+    expect(hindsightOps).toEqual([
+      { name: 'recall', access: 'read', scope: 'botPrivate' },
+      { name: 'retain', access: 'write', scope: 'botPrivate' }
+    ])
+    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(7)
     for (const operation of DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS) {
       expect(operation.name.startsWith('hindsight.')).toBe(false)
     }
@@ -284,11 +292,6 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
       expect.arrayContaining([
         { name: 'recall', access: 'read', scope: 'botPrivate' },
         { name: 'retain', access: 'write', scope: 'botPrivate' },
-        { name: 'sync_retain', access: 'write', scope: 'botPrivate' },
-        { name: 'reflect', access: 'read', scope: 'botPrivate' },
-        { name: 'list_documents', access: 'read', scope: 'botPrivate' },
-        { name: 'update_memory', access: 'write', scope: 'botPrivate' },
-        { name: 'invalidate_memory', access: 'write', scope: 'botPrivate' },
         { name: 'experience.list', access: 'read', scope: 'botPrivate' },
         { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
         { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
@@ -296,9 +299,23 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
         { name: 'experience.setMode', access: 'write', scope: 'botPrivate' }
       ])
     )
+    const defaultNames = DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS.map(
+      (operation) => operation.name
+    )
+    for (const forbidden of [
+      'sync_retain',
+      'reflect',
+      'list_documents',
+      'update_memory',
+      'invalidate_memory',
+      'delete_bank',
+      'clear_memories'
+    ]) {
+      expect(defaultNames).not.toContain(forbidden)
+    }
   })
 
-  it('S08-ACTIVE-WRITE relay tools/call retain and sync_retain create original-dispatch candidates that follow list/decide/promote/recall rules', async () => {
+  it('S08-ACTIVE-WRITE relay tools/call retain (explicit and generated ID) creates original-dispatch candidates that follow list/decide/promote/recall rules', async () => {
     const bank = bankFor(TARGET_BOT)
     const mainScope = trusted()
     const workerScope = workerTrusted()
@@ -309,9 +326,8 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     const configOperationNames = (
       (config as Record<string, unknown>).toolOperations as { name: string }[]
     ).map((operation) => operation.name)
-    expect(configOperationNames).toEqual(
-      expect.arrayContaining(['recall', 'retain', 'sync_retain'])
-    )
+    expect(configOperationNames).toEqual(expect.arrayContaining(['recall', 'retain']))
+    expect(configOperationNames).not.toContain('sync_retain')
     expect(JSON.stringify(config)).not.toContain('hindsight.')
 
     // Seed unrelated old-dispatch and legacy documents for candidate-isolation checks.
@@ -425,24 +441,24 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
       expect.arrayContaining(expectedOwnershipTags)
     )
 
-    // 3) sync_retain without document_id gets a generated independent experience:: ID.
-    const syncRes = await workerRelay.callTool('sync_retain', {
-      content: `${TOPIC} BING active sync retain`
+    // 3) retain without document_id gets a generated independent experience:: ID.
+    const generatedRes = await workerRelay.callTool('retain', {
+      content: `${TOPIC} BING active generated-id retain`
     })
-    expect(upstreamText(syncRes)).toMatchObject({
+    expect(upstreamText(generatedRes)).toMatchObject({
       upstream: true,
-      tool: 'sync_retain'
+      tool: 'retain'
     })
-    const syncBing = storedMemories(server, bank).find((m) =>
+    const bingStored = storedMemories(server, bank).find((m) =>
       m.content.includes(`${TOPIC} BING`)
     )
-    expect(syncBing).toBeDefined()
-    const doc3 = syncBing!.documentId
+    expect(bingStored).toBeDefined()
+    const doc3 = bingStored!.documentId
     expect(doc3).toMatch(
       /^experience::hindsight::bot-main::proj-alpha::W1::R1::D1::[A-Za-z0-9-]+$/
     )
-    expect(syncBing!.tags).toEqual(expect.arrayContaining(expectedOwnershipTags))
-    expect(syncBing!.metadata.providerId).toBe(DEFAULT_EXPERIENCE_PROVIDER_ID)
+    expect(bingStored!.tags).toEqual(expect.arrayContaining(expectedOwnershipTags))
+    expect(bingStored!.metadata.providerId).toBe(DEFAULT_EXPERIENCE_PROVIDER_ID)
 
     const listed = okPayload(await mainRelay.callTool('experience.list', {}))
     const items = listed.items as {
@@ -608,7 +624,8 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect(toolErrorCode(userRes)).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(mcpBefore)
 
-    // Read-only permission cannot write retain/sync_retain but can read recall.
+    // Read-only permission cannot write retain but can read recall; sync_retain
+    // is not in the default callable table at all.
     const readOnlyScope = trusted({
       permissions: {
         botPrivate: 'ro',
@@ -628,7 +645,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
       toolErrorCode(
         await readOnlyRelay.callTool('sync_retain', { content: `${TOPIC} JIA readonly sync` })
       )
-    ).toBe('PERMISSION_DENIED')
+    ).toBe('UNSUPPORTED_OPERATION')
     expect(server.mcpRequests.length).toBe(readOnlyMcpBefore)
     await readOnlyRelay.callTool('recall', { query: 'x' })
     expect(server.mcpRequests.length).toBe(readOnlyMcpBefore + 1)
@@ -672,7 +689,8 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect(server.requests.length).toBe(requestsBefore)
     expect(storedMemories(server, bank).length).toBe(docsBefore)
 
-    // Real old tool names remain available (recall/retain) and provisional ones do not list.
+    // Real default callable names remain available (recall/retain); sync_retain,
+    // management tools and provisional prefixed names do not list.
     const config = await provider.getSessionMcpConfig(mockHostV1ToMemoryScopeContext(mainScope))
     expect(config?.headers?.authorization).toMatch(/^Bearer /)
     const listedNames = (
@@ -681,7 +699,9 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
       ).result as Record<string, unknown>
     ).tools as { name: string }[]
     const names = listedNames.map((tool) => tool.name)
-    expect(names).toEqual(expect.arrayContaining(['recall', 'retain', 'sync_retain']))
+    expect(names).toEqual(expect.arrayContaining(['recall', 'retain']))
+    expect(names).not.toContain('sync_retain')
+    expect(names).not.toContain('delete_bank')
     expect(names.some((name) => name.startsWith('hindsight.'))).toBe(false)
     expect(DEFAULT_RELAY_AUTH_HEADER).toBe('authorization')
     expect(spied).not.toHaveBeenCalled()
