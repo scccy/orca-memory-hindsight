@@ -5,6 +5,10 @@ import {
   experienceDocumentId,
   type ExperienceOwnershipContext
 } from './experience-acceptance.js'
+import {
+  DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS,
+  DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS
+} from './experience-mcp-server.js'
 import { HindsightMemoryProvider } from './hindsight-provider.js'
 import { createMemoryOutboxStorage } from './hindsight-outbox-storage.js'
 import type { MemoryScopeContext } from './memory-provider-spi.js'
@@ -35,6 +39,7 @@ const RELAY_OPTIONS = {
     bindDispatchId: true
   }
 } as const
+const OLD_TOOL_NAMES = DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS.map((operation) => operation.name)
 
 function trusted(
   overrides: Parameters<typeof createMockHostTrustedContext>[0] = {}
@@ -146,15 +151,7 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
   it('S08-V4-S1 same-binding config resolution is stable across calls and tool invocations; explicit toolOperations is a runtime whitelist', async () => {
     const provider = makeProvider()
     const scope = trusted()
-    const expectedOperations = [
-      { name: 'experience.list', access: 'read', scope: 'botPrivate' },
-      { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
-      { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
-      { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
-      { name: 'experience.setMode', access: 'write', scope: 'botPrivate' },
-      { name: 'hindsight.recall', access: 'read', scope: 'botPrivate' },
-      { name: 'hindsight.retain', access: 'write', scope: 'botPrivate' }
-    ]
+    const expectedOperations = DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS
 
     const config1 = await provider.getSessionMcpConfig(
       mockHostV1ToMemoryScopeContext(scope)
@@ -177,12 +174,11 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
         'experience.getMode',
         'experience.decide',
         'experience.promote',
-        'hindsight.recall',
-        'hindsight.retain'
+        ...OLD_TOOL_NAMES
       ].sort()
     )
     expect(okPayload(await relay.callTool('experience.getMode', {})).mode).toBe('bot')
-    await relay.callTool('hindsight.recall', { query: 'x' })
+    await relay.callTool('recall', { query: 'x' })
 
     const config2 = await provider.getSessionMcpConfig(
       mockHostV1ToMemoryScopeContext(scope)
@@ -240,7 +236,7 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
     expect(errorCode(await subsetRelay.callTool('experience.getMode', {}))).toBe(
       'UNSUPPORTED_OPERATION'
     )
-    expect(errorCode(await subsetRelay.callTool('hindsight.recall', { query: 'x' }))).toBe(
+    expect(errorCode(await subsetRelay.callTool('recall', { query: 'x' }))).toBe(
       'UNSUPPORTED_OPERATION'
     )
     expect(subsetSpy).not.toHaveBeenCalled()
@@ -273,8 +269,8 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
             id: body.id,
             result: {
               tools: [
-                { name: 'hindsight.recall', inputSchema: { type: 'object' } },
-                { name: 'hindsight.retain', inputSchema: { type: 'object' } }
+                { name: 'recall', inputSchema: { type: 'object' } },
+                { name: 'retain', inputSchema: { type: 'object' } }
               ]
             }
           }),
@@ -362,7 +358,7 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
     }
 
     mode = 'success'
-    const success = await relay.callTool('hindsight.recall', { query: 'x' })
+    const success = await relay.callTool('recall', { query: 'x' })
     expect(success.status).toBe(200)
     expect(success.text).toContain('normal-content-visible')
     assertNoSecrets(success)
@@ -372,12 +368,12 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
     expect(JSON.stringify(seenHeaders)).not.toContain(leakedRelayToken)
 
     mode = 'error'
-    const upstreamError = await relay.callTool('hindsight.recall', { query: 'x' })
+    const upstreamError = await relay.callTool('recall', { query: 'x' })
     expect(upstreamError.status).toBe(200)
     assertNoSecrets(upstreamError)
 
     mode = 'httpfail'
-    const upstreamHttpError = await relay.callTool('hindsight.recall', { query: 'x' })
+    const upstreamHttpError = await relay.callTool('recall', { query: 'x' })
     expect(upstreamHttpError.status).toBe(200)
     assertNoSecrets(upstreamHttpError)
     expect(upstreamHttpError.text).toContain('HTTP 401')

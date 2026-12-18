@@ -9,6 +9,8 @@ import {
   type ExperienceOwnershipContext
 } from './experience-acceptance.js'
 import {
+  DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS,
+  DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS,
   EXPERIENCE_MCP_TOOL_NAMES,
   SUPPORTED_MCP_PROTOCOL_VERSIONS
 } from './experience-mcp-server.js'
@@ -48,6 +50,10 @@ const RELAY_OPTIONS = {
     bindDispatchId: true
   }
 } as const
+const OLD_TOOL_NAMES = DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS.map((operation) => operation.name)
+const READ_OLD_TOOL_NAMES = DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS.filter(
+  (operation) => operation.access === 'read'
+).map((operation) => operation.name)
 
 function bankFor(botId: string): string {
   return `orca::bot::${botId}`
@@ -272,6 +278,8 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
       string,
       unknown
     >[]
+    expect(operations).toEqual(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS)
+    expect(operations).toHaveLength(42)
     expect(operations).toEqual(
       expect.arrayContaining([
         { name: 'experience.list', access: 'read', scope: 'botPrivate' },
@@ -279,11 +287,10 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
         { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
         { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
         { name: 'experience.setMode', access: 'write', scope: 'botPrivate' },
-        { name: 'hindsight.recall', access: 'read', scope: 'botPrivate' },
-        { name: 'hindsight.retain', access: 'write', scope: 'botPrivate' }
+        { name: 'recall', access: 'read', scope: 'botPrivate' },
+        { name: 'retain', access: 'write', scope: 'botPrivate' }
       ])
     )
-    expect(operations).toHaveLength(7)
     const parsed = MemorySessionMcpConfigSchema.parse(config)
     expect((parsed as Record<string, unknown>).toolOperations).toEqual(operations)
     expect(
@@ -325,16 +332,15 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
 
     const listed = await relay.listTools()
     const names = toolNames(listed)
-    for (const name of [
-      'experience.list',
-      'experience.getMode',
-      'experience.decide',
-      'experience.promote',
-      'hindsight.recall',
-      'hindsight.retain'
-    ]) {
-      expect(names).toContain(name)
-    }
+    expect(names).toEqual(
+      [
+        'experience.list',
+        'experience.getMode',
+        'experience.decide',
+        'experience.promote',
+        ...OLD_TOOL_NAMES
+      ].sort()
+    )
     expect(names).not.toContain('experience.setMode')
 
     const modeResult = await relay.callTool('experience.getMode', {})
@@ -377,8 +383,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
         'experience.getMode',
         'experience.decide',
         'experience.promote',
-        'hindsight.recall',
-        'hindsight.retain'
+        ...OLD_TOOL_NAMES
       ].sort()
     )
 
@@ -392,7 +397,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     })
     const readOnlyRelay = await attachRelay(readOnlyScope)
     expect(toolNames(await readOnlyRelay.listTools())).toEqual(
-      ['experience.list', 'experience.getMode', 'hindsight.recall'].sort()
+      ['experience.list', 'experience.getMode', ...READ_OLD_TOOL_NAMES].sort()
     )
     let callsBefore = handleSpy.mock.calls.length
     let requestsBefore = server.requests.length + server.mcpRequests.length
@@ -406,17 +411,17 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     ).toBe('PERMISSION_DENIED')
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
     expect(
-      errorPayload(await readOnlyRelay.callTool('hindsight.retain', { content: 'nope' })).code
+      errorPayload(await readOnlyRelay.callTool('retain', { content: 'nope' })).code
     ).toBe('PERMISSION_DENIED')
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
     expect(server.requests.length + server.mcpRequests.length).toBe(requestsBefore)
-    const readOk = await readOnlyRelay.callTool('hindsight.recall', { query: 'x' })
+    const readOk = await readOnlyRelay.callTool('recall', { query: 'x' })
     expect(readOk.status).toBe(200)
     expect(server.mcpRequests.length).toBe(requestsBefore + 1)
 
     const workerRelay = await attachRelay(trusted({ caller: WORKER_CALLER }))
     expect(toolNames(await workerRelay.listTools())).toEqual(
-      ['hindsight.recall', 'hindsight.retain'].sort()
+      [...OLD_TOOL_NAMES].sort()
     )
     callsBefore = handleSpy.mock.calls.length
     requestsBefore = server.requests.length + server.mcpRequests.length
@@ -425,7 +430,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     )
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
     expect(server.requests.length + server.mcpRequests.length).toBe(requestsBefore)
-    const workerRead = await workerRelay.callTool('hindsight.recall', { query: 'x' })
+    const workerRead = await workerRelay.callTool('recall', { query: 'x' })
     expect(workerRead.status).toBe(200)
     expect(server.mcpRequests.length).toBe(requestsBefore + 1)
 
@@ -437,7 +442,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     })
     const legacyRelay = await attachRelay(legacyScope)
     expect(toolNames(await legacyRelay.listTools())).toEqual(
-      ['hindsight.recall', 'hindsight.retain'].sort()
+      [...OLD_TOOL_NAMES].sort()
     )
     callsBefore = handleSpy.mock.calls.length
     requestsBefore = server.requests.length + server.mcpRequests.length
@@ -446,15 +451,14 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     )
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
     expect(server.requests.length + server.mcpRequests.length).toBe(requestsBefore)
-    const legacyProxy = await legacyRelay.callTool('hindsight.retain', { content: 'legacy' })
+    const legacyProxy = await legacyRelay.callTool('retain', { content: 'legacy' })
     expect(legacyProxy.status).toBe(200)
     expect(server.mcpRequests.length).toBe(requestsBefore + 1)
 
     const missingCallerScope = trusted({ caller: null })
     const missingCallerRelay = await attachRelay(missingCallerScope)
     const missingCallerNames = toolNames(await missingCallerRelay.listTools())
-    expect(missingCallerNames).not.toContain('experience.list')
-    expect(missingCallerNames).toContain('hindsight.recall')
+    expect(missingCallerNames).toEqual([])
     callsBefore = handleSpy.mock.calls.length
     requestsBefore = server.requests.length + server.mcpRequests.length
     expect(errorPayload(await missingCallerRelay.callTool('experience.list', {})).code).toBe(
@@ -807,8 +811,8 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     const forwardedBefore = relay.forwardedCount
     const requestsBefore = server.requests.length + server.mcpRequests.length
     const deniedHostCalls: [string, Record<string, unknown>, MockHostRelayGrant?][] = [
-      ['hindsight.recall', { query: 'x' }],
-      ['hindsight.retain', { content: 'x' }],
+      ['recall', { query: 'x' }],
+      ['retain', { content: 'x' }],
       ['experience.setMode', { mode: 'bot' }]
     ]
     for (const [tool, args] of deniedHostCalls) {
@@ -847,7 +851,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     const directHandleSpy = vi.spyOn(sdProvider.experienceAcceptance, 'handleHostCall')
     const directMcpBefore = server.mcpRequests.length
     const directRequestsBefore = server.requests.length
-    for (const tool of ['hindsight.recall', 'hindsight.retain']) {
+    for (const tool of ['recall', 'retain']) {
       const res = await direct.callTool(tool, { query: 'x', content: 'x' })
       const code = pendingExperienceError(res)
       expect(['CALLER_UNAUTHORIZED', 'PERMISSION_DENIED']).toContain(code)

@@ -130,8 +130,8 @@ export function createMockHostTrustedContext(
     (caller?.kind === 'user'
       ? 'user-accept-home'
       : caller?.kind === 'worker'
-        ? 'worker-codex-d1'
-        : 'chat-bot-a')
+        ? `worker-${botId}-${runId ?? 'no-run'}-${dispatchId ?? 'no-dispatch'}`
+        : `chat-${botId}-${runId ?? 'no-run'}-${dispatchId ?? 'no-dispatch'}`)
   const sessionRole: MockHostSessionRole =
     overrides.sessionRole ?? (caller?.kind === 'worker' ? 'worker-dispatch' : 'bot-chat')
   return {

@@ -15,6 +15,46 @@ type StoredMemory = {
   metadata: Record<string, string>
 }
 
+const MOCK_HINDSIGHT_MCP_TOOLS = [
+  'retain',
+  'sync_retain',
+  'recall',
+  'reflect',
+  'list_mental_models',
+  'search_mental_models',
+  'get_mental_model',
+  'create_mental_model',
+  'update_mental_model',
+  'delete_mental_model',
+  'refresh_mental_model',
+  'clear_mental_model',
+  'list_directives',
+  'create_directive',
+  'delete_directive',
+  'list_memories',
+  'get_memory',
+  'update_memory',
+  'invalidate_memory',
+  'list_documents',
+  'get_document',
+  'delete_document',
+  'list_operations',
+  'get_operation',
+  'cancel_operation',
+  'list_tags',
+  'get_bank',
+  'update_bank',
+  'delete_bank',
+  'clear_memories',
+  'get_page_tree',
+  'search_pages',
+  'get_page',
+  'create_page_folder',
+  'create_page',
+  'update_page_node',
+  'delete_page_node'
+] as const
+
 export type MockHindsightBehavior = {
   reflectDelayMs: number
   reflectStatus: number
@@ -29,6 +69,7 @@ export type MockHindsightBehavior = {
 
 export class MockHindsightServer {
   private server: Server | null = null
+  private nextMcpMemoryId = 1
   baseUrl = ''
   readonly behavior: MockHindsightBehavior = {
     reflectDelayMs: 0,
@@ -463,37 +504,117 @@ export class MockHindsightServer {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: [
-            {
-              name: 'hindsight.recall',
-              description: 'Mock upstream Hindsight recall tool',
-              inputSchema: {
-                type: 'object',
-                properties: { query: { type: 'string' } },
-                additionalProperties: false
-              }
-            },
-            {
-              name: 'hindsight.retain',
-              description: 'Mock upstream Hindsight retain tool',
-              inputSchema: {
-                type: 'object',
-                properties: { content: { type: 'string' } },
-                additionalProperties: false
-              }
-            }
-          ]
+          tools: MOCK_HINDSIGHT_MCP_TOOLS.map((name) => ({
+            name,
+            description: `Mock upstream Hindsight ${name} tool`,
+            inputSchema:
+              name === 'retain' || name === 'sync_retain'
+                ? {
+                    type: 'object',
+                    properties: {
+                      content: { type: 'string' },
+                      context: { type: 'string' },
+                      tags: { type: 'array', items: { type: 'string' } },
+                      metadata: { type: 'object' },
+                      document_id: { type: 'string' },
+                      strategy: { type: 'string' },
+                      update_mode: { type: 'string' }
+                    },
+                    additionalProperties: true
+                  }
+                : name === 'recall'
+                  ? {
+                      type: 'object',
+                      properties: {
+                        query: { type: 'string' },
+                        tags: { type: 'array', items: { type: 'string' } },
+                        tags_match: { type: 'string' }
+                      },
+                      additionalProperties: true
+                    }
+                  : {
+                      type: 'object',
+                      properties: {},
+                      additionalProperties: true
+                    }
+          }))
         }
       })
     }
     if (method === 'tools/call') {
       const params = isRecordValue(parsedBody.params) ? parsedBody.params : {}
       const name = typeof params.name === 'string' ? params.name : ''
-      if (!name.startsWith('hindsight.')) {
+      if (!(MOCK_HINDSIGHT_MCP_TOOLS as readonly string[]).includes(name)) {
         return send(200, {
           jsonrpc: '2.0',
           id,
           error: { code: -32602, message: `Unknown upstream tool: ${name}` }
+        })
+      }
+      const bankKey = decodeURIComponent(bankId)
+      const args = isRecordValue(params.arguments) ? params.arguments : {}
+      if (name === 'retain' || name === 'sync_retain') {
+        const bank = this.ensureBankState(bankKey)
+        const documentId =
+          typeof args.document_id === 'string' && args.document_id.trim() !== ''
+            ? args.document_id
+            : `mcp-doc-${this.nextMcpMemoryId++}`
+        const tags = Array.isArray(args.tags)
+          ? args.tags.filter((tag): tag is string => typeof tag === 'string')
+          : []
+        const metadata: Record<string, string> = {}
+        if (isRecordValue(args.metadata)) {
+          for (const [key, value] of Object.entries(args.metadata)) {
+            metadata[key] = typeof value === 'string' ? value : JSON.stringify(value)
+          }
+        }
+        const memory: StoredMemory = {
+          id: `mcp-mem-${this.nextMcpMemoryId++}`,
+          content: typeof args.content === 'string' ? args.content : '',
+          ...(typeof args.context === 'string' ? { context: args.context } : {}),
+          documentId,
+          tags: [...tags],
+          metadata
+        }
+        const deferred = name === 'retain' && this.behavior.deferAsyncRetain
+        if (deferred) {
+          bank.pendingMemories.push(memory)
+        } else {
+          bank.memories.push(memory)
+        }
+        const resultPayload =
+          name === 'sync_retain'
+            ? {
+                upstream: true,
+                bankId: bankKey,
+                tool: name,
+                args,
+                document_id: documentId,
+                status: 'completed',
+                message: 'Memory stored successfully',
+                memory_ids: [memory.id]
+              }
+            : {
+                upstream: true,
+                bankId: bankKey,
+                tool: name,
+                args,
+                document_id: documentId,
+                status: 'accepted',
+                message: 'Memory storage initiated',
+                operation_id: `mock-op-${this.nextMcpMemoryId++}`
+              }
+        return send(200, {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(resultPayload)
+              }
+            ]
+          }
         })
       }
       return send(200, {
@@ -505,9 +626,9 @@ export class MockHindsightServer {
               type: 'text',
               text: JSON.stringify({
                 upstream: true,
-                bankId: decodeURIComponent(bankId),
+                bankId: bankKey,
                 tool: name,
-                args: params.arguments ?? {}
+                args
               })
             }
           ]

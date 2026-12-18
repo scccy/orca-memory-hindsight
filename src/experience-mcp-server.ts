@@ -1,6 +1,13 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { HindsightExperienceAcceptance } from './experience-acceptance.js'
+import { botMemoryBankId } from './bank-scope.js'
+import {
+  buildExperienceTags,
+  DEFAULT_EXPERIENCE_PROVIDER_ID,
+  experienceDocumentId,
+  type ExperienceOwnershipContext,
+  type HindsightExperienceAcceptance
+} from './experience-acceptance.js'
 import type { MemorySessionMcpToolOperation } from './contracts/memory-providers/memory-provider-schemas.js'
 import {
   createHostV1ContextAdapter,
@@ -34,6 +41,36 @@ export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18'
 export const DEFAULT_RELAY_MCP_PATH = '/mcp/experience'
 export const DEFAULT_RELAY_MCP_HOST = '127.0.0.1'
 
+const OWNERSHIP_TAG_PREFIXES = [
+  'scope:',
+  'provider:',
+  'bot:',
+  'bank:',
+  'project:',
+  'worktree:',
+  'run:',
+  'dispatch:'
+] as const
+
+const OWNERSHIP_METADATA_KEYS = [
+  'source',
+  'botId',
+  'providerId',
+  'bankId',
+  'scope',
+  'projectKey',
+  'worktreeId',
+  'runId',
+  'dispatchId'
+] as const
+
+function isOwnershipNamespaceTag(tag: string): boolean {
+  return (
+    tag === 'wip' ||
+    OWNERSHIP_TAG_PREFIXES.some((prefix) => tag.startsWith(prefix))
+  )
+}
+
 export const EXPERIENCE_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
   { name: 'experience.list', access: 'read', scope: 'botPrivate' },
   { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
@@ -42,10 +79,82 @@ export const EXPERIENCE_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperat
   { name: 'experience.setMode', access: 'write', scope: 'botPrivate' }
 ]
 
-export const DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
-  { name: 'hindsight.recall', access: 'read', scope: 'botPrivate' },
-  { name: 'hindsight.retain', access: 'write', scope: 'botPrivate' }
-]
+/**
+ * Real Hindsight MCP tool names (unprefixed) confirmed from the official
+ * Hindsight v1.3.2 documentation and `hindsight_api/api/mcp.py`
+ * (`_SINGLE_BANK_TOOLS` for a `/mcp/{bank_id}/` memory-bank endpoint).
+ *
+ * `update_memory` and `invalidate_memory` are present in Hindsight v1.3.2's
+ * single-bank tool set even though the generated documentation page does not
+ * list them. Knowledge-bank tools and multi-bank-only bank-management tools
+ * are not listed by a `/mcp/{bank_id}/` memory-bank endpoint.
+ */
+export const HINDSIGHT_SINGLE_BANK_TOOL_NAMES = [
+  'retain',
+  'sync_retain',
+  'recall',
+  'reflect',
+  'list_mental_models',
+  'search_mental_models',
+  'get_mental_model',
+  'create_mental_model',
+  'update_mental_model',
+  'delete_mental_model',
+  'refresh_mental_model',
+  'clear_mental_model',
+  'list_directives',
+  'create_directive',
+  'delete_directive',
+  'list_memories',
+  'get_memory',
+  'update_memory',
+  'invalidate_memory',
+  'list_documents',
+  'get_document',
+  'delete_document',
+  'list_operations',
+  'get_operation',
+  'cancel_operation',
+  'list_tags',
+  'get_bank',
+  'update_bank',
+  'delete_bank',
+  'clear_memories',
+  'get_page_tree',
+  'search_pages',
+  'get_page',
+  'create_page_folder',
+  'create_page',
+  'update_page_node',
+  'delete_page_node'
+] as const
+
+const HINDSIGHT_SINGLE_BANK_READ_TOOLS = new Set<string>([
+  'recall',
+  'reflect',
+  'list_mental_models',
+  'search_mental_models',
+  'get_mental_model',
+  'list_directives',
+  'list_memories',
+  'get_memory',
+  'list_documents',
+  'get_document',
+  'list_operations',
+  'get_operation',
+  'list_tags',
+  'get_bank',
+  'get_page_tree',
+  'search_pages',
+  'get_page'
+])
+
+export const DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] =
+  HINDSIGHT_SINGLE_BANK_TOOL_NAMES.map((name) => ({
+    name,
+    access: HINDSIGHT_SINGLE_BANK_READ_TOOLS.has(name) ? 'read' : 'write',
+    scope: 'botPrivate'
+  }))
 
 export const DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperation[] = [
   ...EXPERIENCE_MCP_TOOL_OPERATIONS,
@@ -113,6 +222,8 @@ export type ExperienceMcpRelayOptions = {
   fetchImpl?: typeof fetch
   toolOperations?: MemorySessionMcpToolOperation[]
   allowUserUpstreamProxyTools?: boolean
+  providerId?: string
+  resolveBankId?: (botId: string) => string
 }
 
 export type ExperienceMcpHttpServerOptions = ExperienceMcpRelayOptions & {
@@ -433,6 +544,8 @@ function buildAcceptanceRequest(
 export class ExperienceMcpHttpServer {
   readonly options: ExperienceMcpHttpServerOptions
   private readonly toolOperations: MemorySessionMcpToolOperation[]
+  private readonly providerId: string
+  private readonly resolveBankId: (botId: string) => string
 
   private server: Server | null = null
   private baseUrl = ''
@@ -450,6 +563,11 @@ export class ExperienceMcpHttpServer {
     this.toolOperations = (options.toolOperations ?? DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).map(
       (operation) => ({ ...operation })
     )
+    this.providerId = (options.providerId ?? DEFAULT_EXPERIENCE_PROVIDER_ID).trim()
+    if (this.providerId === '') {
+      throw new Error('Experience MCP relay providerId must be non-empty')
+    }
+    this.resolveBankId = options.resolveBankId ?? ((botId) => botMemoryBankId(botId))
     const staticToken = options.relayAuth?.staticToken
     if (staticToken) {
       this.rememberSecret(staticToken)
@@ -1104,6 +1222,15 @@ export class ExperienceMcpHttpServer {
       this.sendToolFailure(res, id, accessError)
       return
     }
+    let forwardParams = params
+    if (name === 'retain' || name === 'sync_retain') {
+      const prepared = this.prepareOwnedRetainParams(rawScope, name, params)
+      if (!prepared.ok) {
+        this.sendToolFailure(res, id, prepared.error)
+        return
+      }
+      forwardParams = prepared.params
+    }
     const upstream = this.options.upstreamMcp
     if (!upstream) {
       this.sendToolFailure(res, id, {
@@ -1129,7 +1256,7 @@ export class ExperienceMcpHttpServer {
           jsonrpc: '2.0',
           id,
           method: 'tools/call',
-          params
+          params: forwardParams
         }),
         signal: AbortSignal.timeout(30_000)
       })
@@ -1182,6 +1309,162 @@ export class ExperienceMcpHttpServer {
     const fieldName = this.scopeAdapter.fieldNames.targetBotId
     const value = rawScope[fieldName]
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  }
+
+  private dispatchScopeState(
+    rawScope: JsonRecord
+  ):
+    | { kind: 'none' }
+    | { kind: 'invalid'; message: string }
+    | { kind: 'dispatch'; adapted: HostTrustedContext } {
+    const fieldNames = this.scopeAdapter.fieldNames
+    const rawRun = rawScope[fieldNames.runId]
+    const rawDispatch = rawScope[fieldNames.dispatchId]
+    const runValue = typeof rawRun === 'string' ? rawRun.trim() : ''
+    const dispatchValue = typeof rawDispatch === 'string' ? rawDispatch.trim() : ''
+    const hasRun = rawRun !== undefined && rawRun !== null && rawRun !== ''
+    const hasDispatch = rawDispatch !== undefined && rawDispatch !== null && rawDispatch !== ''
+    if (!hasRun && !hasDispatch) {
+      return { kind: 'none' }
+    }
+    if (runValue === '' || dispatchValue === '') {
+      return {
+        kind: 'invalid',
+        message: 'Trusted dispatch scope requires both runId and dispatchId'
+      }
+    }
+    const rawCaller = rawScope[fieldNames.caller]
+    if (rawCaller === undefined || rawCaller === null) {
+      return {
+        kind: 'invalid',
+        message: 'Trusted dispatch scope requires a trusted caller'
+      }
+    }
+    const adapted = this.tryAdaptScope(rawScope)
+    if (!adapted) {
+      return {
+        kind: 'invalid',
+        message: 'Trusted dispatch scope is missing required host context fields'
+      }
+    }
+    return { kind: 'dispatch', adapted }
+  }
+
+  private prepareOwnedRetainParams(
+    rawScope: JsonRecord,
+    name: string,
+    params: JsonRecord
+  ): { ok: true; params: JsonRecord } | { ok: false; error: PluginFailure } {
+    const dispatchState = this.dispatchScopeState(rawScope)
+    if (dispatchState.kind === 'invalid') {
+      return {
+        ok: false,
+        error: { code: 'INVALID_HOST_CONTEXT', message: dispatchState.message }
+      }
+    }
+    if (dispatchState.kind === 'none') {
+      return { ok: true, params }
+    }
+    const adapted = dispatchState.adapted
+    const rawArgs = params.arguments
+    if (rawArgs !== undefined && !isRecord(rawArgs)) {
+      return {
+        ok: false,
+        error: { code: 'INVALID_REQUEST', message: `${name} arguments must be an object` }
+      }
+    }
+    const args: JsonRecord = rawArgs ?? {}
+    let originalTags: string[] = []
+    if (args.tags !== undefined) {
+      if (!Array.isArray(args.tags) || !args.tags.every((tag) => typeof tag === 'string')) {
+        return {
+          ok: false,
+          error: { code: 'INVALID_REQUEST', message: `${name} tags must be an array of strings` }
+        }
+      }
+      originalTags = args.tags as string[]
+    }
+    let originalMetadata: JsonRecord = {}
+    if (args.metadata !== undefined) {
+      if (!isRecord(args.metadata)) {
+        return {
+          ok: false,
+          error: { code: 'INVALID_REQUEST', message: `${name} metadata must be an object` }
+        }
+      }
+      originalMetadata = { ...args.metadata }
+    }
+    let documentSuffix: string
+    if (args.document_id !== undefined) {
+      if (typeof args.document_id !== 'string' || args.document_id.trim() === '') {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_REQUEST',
+            message: `${name} document_id must be a non-empty string`
+          }
+        }
+      }
+      documentSuffix = args.document_id.trim()
+    } else {
+      documentSuffix = randomUUID()
+    }
+    const ownership: ExperienceOwnershipContext = {
+      providerId: this.providerId,
+      targetBotId: adapted.targetBotId,
+      ...(adapted.projectKey !== undefined ? { projectKey: adapted.projectKey } : {}),
+      ...(adapted.worktreeId !== undefined ? { worktreeId: adapted.worktreeId } : {}),
+      runId: adapted.runId,
+      dispatchId: adapted.dispatchId
+    }
+    const bankId = this.resolveBankId(adapted.targetBotId)
+    if (bankId.trim() === '') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_HOST_CONTEXT',
+          message: 'Unable to resolve the trusted memory bank for the active dispatch'
+        }
+      }
+    }
+    const ownershipTags = buildExperienceTags({ ...ownership, bankId, scope: 'private' })
+    const filteredTags = originalTags.filter((tag) => !isOwnershipNamespaceTag(tag))
+    const mergedTags = [
+      ...filteredTags,
+      ...ownershipTags.filter((tag) => !filteredTags.includes(tag))
+    ]
+    const sanitizedMetadata: JsonRecord = {}
+    for (const [key, value] of Object.entries(originalMetadata)) {
+      if (!OWNERSHIP_METADATA_KEYS.includes(key as (typeof OWNERSHIP_METADATA_KEYS)[number])) {
+        sanitizedMetadata[key] = value
+      }
+    }
+    const ownershipMetadata: JsonRecord = {
+      source: 'orca',
+      botId: ownership.targetBotId,
+      providerId: ownership.providerId,
+      bankId,
+      scope: 'private',
+      ...(ownership.projectKey !== undefined ? { projectKey: ownership.projectKey } : {}),
+      ...(ownership.worktreeId !== undefined ? { worktreeId: ownership.worktreeId } : {}),
+      runId: ownership.runId,
+      dispatchId: ownership.dispatchId
+    }
+    return {
+      ok: true,
+      params: {
+        ...params,
+        arguments: {
+          ...args,
+          document_id: experienceDocumentId(ownership, documentSuffix),
+          tags: mergedTags,
+          metadata: {
+            ...sanitizedMetadata,
+            ...ownershipMetadata
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -1287,6 +1570,13 @@ export class ExperienceMcpHttpServer {
       return {
         code: 'PERMISSION_DENIED',
         message: 'Current effective permissions do not allow writing through the relay entry'
+      }
+    }
+    const dispatchState = this.dispatchScopeState(rawScope)
+    if (dispatchState.kind === 'invalid') {
+      return {
+        code: 'INVALID_HOST_CONTEXT',
+        message: dispatchState.message
       }
     }
     return null

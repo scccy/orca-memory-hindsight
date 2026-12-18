@@ -9,6 +9,7 @@ import {
   type ExperienceOwnershipContext
 } from './experience-acceptance.js'
 import {
+  DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS,
   DEFAULT_RELAY_AUTH_HEADER,
   EXPERIENCE_MCP_TOOL_NAMES,
   SUPPORTED_MCP_PROTOCOL_VERSIONS
@@ -55,6 +56,7 @@ const RELAY_OPTIONS = {
     bindDispatchId: true
   }
 } as const
+const OLD_TOOL_NAMES = DEFAULT_HINDSIGHT_MCP_TOOL_OPERATIONS.map((operation) => operation.name)
 
 function bankFor(botId: string): string {
   return `orca::bot::${botId}`
@@ -267,7 +269,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(relayHeaderValue).toMatch(/^Bearer [A-Za-z0-9_-]{32,}$/)
     expect(relayHeaderValue).not.toContain(ADMIN_TOKEN)
     expect(relay.config.headers?.['x-orca-bot-key']).toBeUndefined()
-    expect(relay.config.toolOperations).toHaveLength(7)
+    expect(relay.config.toolOperations).toHaveLength(42)
 
     const init = await relay.initialize()
     expect(init.status).toBe(200)
@@ -283,7 +285,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(listed.status).toBe(200)
     const result = (listed.json as Record<string, unknown>).result as Record<string, unknown>
     const tools = result.tools as { name: string; inputSchema?: Record<string, unknown> }[]
-    const names = tools.map((tool) => tool.name)
+    const names = tools.map((tool) => tool.name).sort()
     for (const name of [
       'experience.list',
       'experience.decide',
@@ -293,13 +295,21 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       expect(names).toContain(name)
     }
     expect(names).not.toContain('experience.setMode')
-    expect(names).toEqual(expect.arrayContaining(['hindsight.recall', 'hindsight.retain']))
+    expect(names).toEqual(
+      [
+        'experience.list',
+        'experience.decide',
+        'experience.promote',
+        'experience.getMode',
+        ...OLD_TOOL_NAMES
+      ].sort()
+    )
     for (const tool of tools.filter((t) => EXPERIENCE_MCP_TOOL_NAMES.includes(t.name as never))) {
       expect(tool.inputSchema?.type).toBe('object')
       expect(tool.inputSchema?.additionalProperties).toBe(false)
     }
 
-    const upstreamCall = await relay.callTool('hindsight.recall', { query: 'retained topic' })
+    const upstreamCall = await relay.callTool('recall', { query: 'retained topic' })
     expect(upstreamCall.status).toBe(200)
     const upstreamResult = (upstreamCall.json as Record<string, unknown>).result as Record<
       string,
@@ -309,7 +319,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       ((upstreamResult.content as { text?: string }[] | undefined)?.[0]?.text) ?? ''
     )
     expect(upstreamText).toContain('"upstream":true')
-    expect(upstreamText).toContain('"tool":"hindsight.recall"')
+    expect(upstreamText).toContain('"tool":"recall"')
     expect(upstreamText).toContain(bankFor(TARGET_BOT))
 
     const upstreamRequest = server.mcpRequests[server.mcpRequests.length - 1]
@@ -329,14 +339,14 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     const legacyAcceptance = await legacyRelay.callTool('experience.list', {})
     const legacyError = errorPayload(legacyAcceptance)
     expect(legacyError.code).toBe('INVALID_HOST_CONTEXT')
-    const legacyProxy = await legacyRelay.callTool('hindsight.retain', { content: 'legacy turn' })
+    const legacyProxy = await legacyRelay.callTool('retain', { content: 'legacy turn' })
     expect(legacyProxy.status).toBe(200)
     const legacyProxyResult = (legacyProxy.json as Record<string, unknown>).result as Record<
       string,
       unknown
     >
     expect(String((legacyProxyResult.content as { text?: string }[])[0]?.text)).toContain(
-      '"tool":"hindsight.retain"'
+      '"tool":"retain"'
     )
 
     // Toggle: with relay MCP disabled the legacy Hindsight MCP config remains.
@@ -603,7 +613,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     const otherBotRelay = await attachRelay(trusted({ caller: { kind: 'bot', id: OTHER_BOT } }))
     let beforeMcp = server.mcpRequests.length
     expect(
-      errorPayload(await otherBotRelay.callTool('hindsight.recall', { query: 'x' })).code
+      errorPayload(await otherBotRelay.callTool('recall', { query: 'x' })).code
     ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
 
@@ -620,7 +630,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     )
     beforeMcp = server.mcpRequests.length
     expect(
-      errorPayload(await revokedRelay.callTool('hindsight.recall', { query: 'x' })).code
+      errorPayload(await revokedRelay.callTool('recall', { query: 'x' })).code
     ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
 
@@ -638,11 +648,11 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     )
     beforeMcp = server.mcpRequests.length
     expect(
-      errorPayload(await readOnlyRelay.callTool('hindsight.retain', { content: 'x' })).code
+      errorPayload(await readOnlyRelay.callTool('retain', { content: 'x' })).code
     ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
     expect(
-      errorPayload(await readOnlyRelay.callTool('hindsight.recall', { query: 'x' })).code
+      errorPayload(await readOnlyRelay.callTool('recall', { query: 'x' })).code
     ).toBe('CALLER_UNAUTHORIZED')
     expect(server.mcpRequests.length).toBe(beforeMcp)
 
@@ -650,7 +660,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     // permissions, while its acceptance tools stay rejected.
     const workerRelay = await attachRelay(trusted({ caller: WORKER_CALLER }))
     beforeMcp = server.mcpRequests.length
-    const workerRecall = await workerRelay.callTool('hindsight.recall', { query: 'x' })
+    const workerRecall = await workerRelay.callTool('recall', { query: 'x' })
     expect(workerRecall.status).toBe(200)
     expect((workerRecall.json as Record<string, unknown>).error).toBeUndefined()
     expect(server.mcpRequests.length).toBe(beforeMcp + 1)
@@ -660,7 +670,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     const oldDispatchScope = trusted({ runId: 'R0', dispatchId: 'D0' })
     beforeMcp = server.mcpRequests.length
     const oldDispatchResult = await relayWithScope(provider, trusted(), oldDispatchScope, (r) =>
-      r.callTool('hindsight.recall', { query: 'old dispatch' })
+      r.callTool('recall', { query: 'old dispatch' })
     )
     expect(errorPayload(oldDispatchResult).code).toBe('INVALID_HOST_CONTEXT')
     expect(server.mcpRequests.length).toBe(beforeMcp)
@@ -1161,18 +1171,18 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       const relay = new MockHostRelay(config!, scope)
       const listed = await relay.listTools()
       const result = (listed.json as Record<string, unknown>).result as Record<string, unknown>
-      const names = (result.tools as { name: string }[]).map((tool) => tool.name)
+      const names = (result.tools as { name: string }[]).map((tool) => tool.name).sort()
       expect(names).toEqual(
-        expect.arrayContaining([
+        [
           'experience.list',
           'experience.decide',
           'experience.promote',
           'experience.getMode',
-          'hindsight.recall',
-          'hindsight.retain'
-        ])
+          ...OLD_TOOL_NAMES
+        ].sort()
       )
       expect(names).not.toContain('experience.setMode')
+      expect(names.some((name) => name.startsWith('hindsight.'))).toBe(false)
       expect(relay.url).toBe(config?.url)
 
       const url = config!.url!

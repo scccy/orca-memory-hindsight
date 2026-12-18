@@ -181,6 +181,8 @@ export class HindsightMemoryProvider implements MemoryProvider {
             }
       this.experienceMcpServer = new ExperienceMcpHttpServer({
         ...relayOptions,
+        providerId: this.providerId,
+        resolveBankId: (botId) => this.effectiveBankId(botId),
         ...(upstreamMcp === false ? { upstreamMcp: false } : { upstreamMcp }),
         acceptance: this.experienceAcceptance
       })
