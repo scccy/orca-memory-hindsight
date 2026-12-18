@@ -936,22 +936,24 @@ installation/enabling/host restart; and cross-service end-to-end operation.
    `metadata` shape and whether the host later sends ownership metadata through its own
    Worker wrapper/adapter.
 
-## 10. Local delivery boundary (v4)
+## 10. Delivery boundary (v4)
 
-- **Local version/source:** `/Volumes/project/github/orca-memory-hindsight` on `main`;
-  the latest local commit (on top of `da522a4`) includes the callable-policy correction
+- **Source:** the `orca-memory-hindsight` repository on `main`;
+  the latest commit (on top of `da522a4`) includes the callable-policy correction
   follow-up (default 7-entry callable table vs 37-tool discovered catalog, trusted
   `sync_retain`/management opt-in gates, category and cross-Bank guards; see worker
   report for the commit SHA).
-- **Remote Git URL:** `https://github.com/scccy/orca-memory-hindsight.git` — new commits
-  are **not pushed**; the remote does not contain these changes.
+- **Remote Git URL:** `https://github.com/scccy/orca-memory-hindsight.git` — the S08
+  commits are pushed to `main`. The worker entry is dependency-free at runtime, so
+  GitHub installations need no `npm install` or committed `dist/` build.
 - **Delivery boundary:** no plugin install, no host restart, no enabling the plugin, no
-  user-configuration changes, no push/merge, and no real services/credentials/user
-  data/OpenViking/Jira changes were performed. Validation is local and isolated with mock
-  host relay + mock Hindsight only.
-- **Acceptance materials:** local commit and changed files, red→green→regression command
+  user-configuration changes, and no real services/credentials/user data/OpenViking/Jira
+  changes were performed. Validation is local and isolated with mock host relay + mock
+  Hindsight only, plus a clean `git archive` import check of the worker entry without
+  `node_modules`.
+- **Acceptance materials:** commit(s) and changed files, red→green→regression command
   logs, the tool/permission mapping table in §6.1.1, config-stability/status/redaction/
   write-path evidence, and the unverified list/host questions in §9.
-- **Integration:** follow §8; after user approval, install from the local source, then
-  repeat the same examples against a real host + Hindsight test Bot/bank and verify the
-  project knowledge base and document/link snapshots remain unchanged.
+- **Integration:** follow §8; after user approval, install from the GitHub repository URL,
+  then repeat the same examples against a real host + Hindsight test Bot/bank and verify
+  the project knowledge base and document/link snapshots remain unchanged.

@@ -1,8 +1,4 @@
-import * as z from 'zod'
-import {
-  MemoryScopePermissionsSchema,
-  type MemoryScopePermissions
-} from './contracts/memory-providers/memory-provider-schemas.js'
+import type { MemoryScopePermissions } from './contracts/memory-providers/memory-provider-schemas.js'
 
 /**
  * Draft assumptions for S08 host/plugin handoff.
@@ -21,6 +17,9 @@ export type AcceptanceMode = (typeof ACCEPTANCE_MODES)[number]
 
 export const HOST_CALLER_KINDS = ['worker', 'bot', 'user'] as const
 export type HostCallerKind = (typeof HOST_CALLER_KINDS)[number]
+
+const MEMORY_SCOPE_PERMISSION_VALUES = ['rw', 'ro', 'none'] as const
+type MemoryScopePermission = (typeof MEMORY_SCOPE_PERMISSION_VALUES)[number]
 
 export type HostCaller = {
   kind: HostCallerKind
@@ -80,23 +79,239 @@ export const HOST_TRUSTED_CONTEXT_ASSUMPTIONS = [
   'reviewMode is not sent by host v1; the plugin-maintained persisted switch is authoritative. If a trusted context carries reviewMode it is only a consistency hint and a mismatch returns MODE_MISMATCH.'
 ] as const
 
-const NonEmptyStringSchema = z.string().trim().min(1)
+type HostSchemaIssue = {
+  path: (string | number)[]
+  message: string
+}
 
-export const HostCallerSchema = z.object({
-  kind: z.enum(HOST_CALLER_KINDS),
-  id: NonEmptyStringSchema
-})
+type HostSchemaResult<T> =
+  | { success: true; data: T }
+  | { success: false; error: { issues: HostSchemaIssue[] } }
 
-export const HostTrustedContextSchema = z.object({
-  caller: HostCallerSchema,
-  targetBotId: NonEmptyStringSchema,
-  projectKey: NonEmptyStringSchema.optional(),
-  worktreeId: NonEmptyStringSchema.optional(),
-  runId: NonEmptyStringSchema,
-  dispatchId: NonEmptyStringSchema,
-  permissions: MemoryScopePermissionsSchema,
-  reviewMode: z.enum(ACCEPTANCE_MODES).optional()
-})
+type HostSchema<T> = {
+  safeParse(input: unknown): HostSchemaResult<T>
+  parse(input: unknown): T
+}
+
+function receivedType(value: unknown): string {
+  if (value === null) {
+    return 'null'
+  }
+  if (Array.isArray(value)) {
+    return 'array'
+  }
+  return typeof value
+}
+
+function pushIssue(
+  issues: HostSchemaIssue[],
+  path: (string | number)[],
+  message: string
+): void {
+  issues.push({ path, message })
+}
+
+function optionList(values: readonly string[]): string {
+  return values.map((entry) => `"${entry}"`).join('|')
+}
+
+function parseNonEmptyString(
+  value: unknown,
+  path: (string | number)[],
+  issues: HostSchemaIssue[]
+): string | undefined {
+  if (typeof value !== 'string') {
+    pushIssue(issues, path, `Invalid input: expected string, received ${receivedType(value)}`)
+    return undefined
+  }
+  const trimmed = value.trim()
+  if (trimmed.length === 0) {
+    pushIssue(issues, path, 'Too small: expected string to have >=1 characters')
+    return undefined
+  }
+  return trimmed
+}
+
+function isHostCallerKind(value: unknown): value is HostCallerKind {
+  return typeof value === 'string' && (HOST_CALLER_KINDS as readonly string[]).includes(value)
+}
+
+function isAcceptanceMode(value: unknown): value is AcceptanceMode {
+  return typeof value === 'string' && (ACCEPTANCE_MODES as readonly string[]).includes(value)
+}
+
+function isMemoryScopePermission(value: unknown): value is MemoryScopePermission {
+  return (
+    typeof value === 'string' &&
+    (MEMORY_SCOPE_PERMISSION_VALUES as readonly string[]).includes(value)
+  )
+}
+
+function parseHostCaller(
+  value: unknown,
+  path: (string | number)[],
+  issues: HostSchemaIssue[]
+): HostCaller | undefined {
+  if (!isRecord(value)) {
+    pushIssue(issues, path, `Invalid input: expected object, received ${receivedType(value)}`)
+    return undefined
+  }
+  const kind = value.kind
+  if (!isHostCallerKind(kind)) {
+    pushIssue(
+      issues,
+      [...path, 'kind'],
+      `Invalid option: expected one of ${optionList(HOST_CALLER_KINDS)}`
+    )
+  }
+  const id = parseNonEmptyString(value.id, [...path, 'id'], issues)
+  if (!isHostCallerKind(kind) || id === undefined) {
+    return undefined
+  }
+  return { kind, id }
+}
+
+function readMemoryScopePermission(
+  record: Record<string, unknown>,
+  key: keyof MemoryScopePermissions,
+  path: (string | number)[],
+  issues: HostSchemaIssue[]
+): MemoryScopePermission | undefined {
+  const value = record[key]
+  if (isMemoryScopePermission(value)) {
+    return value
+  }
+  pushIssue(
+    issues,
+    [...path, key],
+    typeof value === 'string'
+      ? `Invalid option: expected one of ${optionList(MEMORY_SCOPE_PERMISSION_VALUES)}`
+      : `Invalid input: expected string, received ${receivedType(value)}`
+  )
+  return undefined
+}
+
+function parseMemoryScopePermissions(
+  value: unknown,
+  path: (string | number)[],
+  issues: HostSchemaIssue[]
+): MemoryScopePermissions | undefined {
+  if (!isRecord(value)) {
+    pushIssue(issues, path, `Invalid input: expected object, received ${receivedType(value)}`)
+    return undefined
+  }
+  const botPrivate = readMemoryScopePermission(value, 'botPrivate', path, issues)
+  const botProject = readMemoryScopePermission(value, 'botProject', path, issues)
+  const projectShared = readMemoryScopePermission(value, 'projectShared', path, issues)
+  const sessionScratch = readMemoryScopePermission(value, 'sessionScratch', path, issues)
+  if (
+    botPrivate === undefined ||
+    botProject === undefined ||
+    projectShared === undefined ||
+    sessionScratch === undefined
+  ) {
+    return undefined
+  }
+  return { botPrivate, botProject, projectShared, sessionScratch }
+}
+
+function readAcceptanceMode(
+  value: unknown,
+  path: (string | number)[],
+  issues: HostSchemaIssue[]
+): AcceptanceMode | undefined {
+  if (isAcceptanceMode(value)) {
+    return value
+  }
+  pushIssue(
+    issues,
+    path,
+    typeof value === 'string'
+      ? `Invalid option: expected one of ${optionList(ACCEPTANCE_MODES)}`
+      : `Invalid input: expected string, received ${receivedType(value)}`
+  )
+  return undefined
+}
+
+function parseHostTrustedContext(
+  value: unknown,
+  issues: HostSchemaIssue[]
+): HostTrustedContext | undefined {
+  if (!isRecord(value)) {
+    pushIssue(issues, [], `Invalid input: expected object, received ${receivedType(value)}`)
+    return undefined
+  }
+  const caller = parseHostCaller(value.caller, ['caller'], issues)
+  const targetBotId = parseNonEmptyString(value.targetBotId, ['targetBotId'], issues)
+  const projectKey =
+    value.projectKey === undefined
+      ? undefined
+      : parseNonEmptyString(value.projectKey, ['projectKey'], issues)
+  const worktreeId =
+    value.worktreeId === undefined
+      ? undefined
+      : parseNonEmptyString(value.worktreeId, ['worktreeId'], issues)
+  const runId = parseNonEmptyString(value.runId, ['runId'], issues)
+  const dispatchId = parseNonEmptyString(value.dispatchId, ['dispatchId'], issues)
+  const permissions = parseMemoryScopePermissions(value.permissions, ['permissions'], issues)
+  const reviewMode =
+    value.reviewMode === undefined
+      ? undefined
+      : readAcceptanceMode(value.reviewMode, ['reviewMode'], issues)
+  if (
+    issues.length > 0 ||
+    caller === undefined ||
+    targetBotId === undefined ||
+    runId === undefined ||
+    dispatchId === undefined ||
+    permissions === undefined
+  ) {
+    return undefined
+  }
+  return {
+    caller,
+    targetBotId,
+    ...(projectKey !== undefined ? { projectKey } : {}),
+    ...(worktreeId !== undefined ? { worktreeId } : {}),
+    runId,
+    dispatchId,
+    permissions,
+    ...(reviewMode !== undefined ? { reviewMode } : {})
+  }
+}
+
+function createHostSchema<T>(
+  validate: (input: unknown, issues: HostSchemaIssue[]) => T | undefined
+): HostSchema<T> {
+  const safeParse = (input: unknown): HostSchemaResult<T> => {
+    const issues: HostSchemaIssue[] = []
+    const data = validate(input, issues)
+    if (issues.length > 0 || data === undefined) {
+      return { success: false, error: { issues } }
+    }
+    return { success: true, data }
+  }
+  return {
+    safeParse,
+    parse(input: unknown): T {
+      const result = safeParse(input)
+      if (!result.success) {
+        const details = result.error.issues
+          .map((issue) => `${issue.path.join('.') || 'context'}: ${issue.message}`)
+          .join('; ')
+        throw new HostTrustedContextError(`Invalid trusted host context (${details})`)
+      }
+      return result.data
+    }
+  }
+}
+
+export const HostCallerSchema: HostSchema<HostCaller> = createHostSchema((input, issues) =>
+  parseHostCaller(input, [], issues)
+)
+
+export const HostTrustedContextSchema: HostSchema<HostTrustedContext> =
+  createHostSchema(parseHostTrustedContext)
 
 export class HostTrustedContextError extends Error {
   constructor(message: string) {
