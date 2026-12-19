@@ -104,6 +104,9 @@ function mirrorEntries(scope: MockHostV1Context): [string, string][] {
   return entries
 }
 
+// Mirrors the Orca host, which percent-encodes every mirror header value (including
+// `x-orca-memory-branch = encodeURIComponent(ctx.branch)` so branch names with `/` or
+// non-ASCII characters remain valid HTTP header values).
 function mirrorHeaders(
   scope: MockHostV1Context,
   mode: MockRelayMirrorMode

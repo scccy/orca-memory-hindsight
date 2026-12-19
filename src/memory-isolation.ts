@@ -190,12 +190,13 @@ function baselineTagGroup(): MemoryTagGroup {
 /**
  * Build recall/reflect read filter for the given session context.
  *
- * - dev with projectKey: tags=[project:<k>, <batch>] + any_strict (baseline +
- *   own batch; never scope:private OR, so other dev batches cannot match).
- * - baseline with projectKey: tags=[project:<k>] + any_strict (wip docs are
- *   post-filtered).
- * - no projectKey: tag_groups AND(scope:private any_strict, NOT wip any),
- *   OR-ed with the own batch for dev sessions.
+ * - dev with projectKey: OR(AND(project:<k> any_strict, NOT wip any),
+ *   batchTag any_strict): the shared baseline plus the current worktree's own
+ *   development memories (which carry `wip` + `batchTag`), never other
+ *   worktrees' batches or unrelated `wip` documents.
+ * - dev without projectKey: tags=[batchTag] + any_strict (only this batch).
+ * - baseline with projectKey: AND(project:<k> any_strict, NOT wip any).
+ * - baseline without projectKey (Bot Home): AND(scope:private any_strict, NOT wip any).
  *
  * The fallback fields (`tags`/`tags_match`) are used when the server rejects
  * `tag_groups`, always combined with the defensive post-filter.
@@ -207,9 +208,14 @@ export function buildReadFilter(ctx: MemoryIsolationContext): MemoryReadFilter {
       return {
         tag_groups: [
           {
-            and: [
-              { tags: [iso.projectTag, iso.batchTag], match: 'any_strict' },
-              { not: { tags: [EXPERIENCE_WIP_TAG], match: 'any' } }
+            or: [
+              {
+                and: [
+                  { tags: [iso.projectTag], match: 'any_strict' },
+                  { not: { tags: [EXPERIENCE_WIP_TAG], match: 'any' } }
+                ]
+              },
+              { tags: [iso.batchTag], match: 'any_strict' }
             ]
           }
         ],
@@ -222,21 +228,8 @@ export function buildReadFilter(ctx: MemoryIsolationContext): MemoryReadFilter {
       }
     }
     return {
-      tag_groups: [
-        {
-          or: [
-            baselineTagGroup(),
-            {
-              and: [
-                { tags: [iso.batchTag], match: 'all_strict' },
-                { not: { tags: [EXPERIENCE_WIP_TAG], match: 'any' } }
-              ]
-            }
-          ]
-        }
-      ],
-      tags: ['scope:private'],
-      tags_match: 'all_strict',
+      tags: [iso.batchTag],
+      tags_match: 'any_strict',
       batchTag: iso.batchTag,
       batchTagLabel: iso.batchTag,
       dev: true
@@ -261,7 +254,7 @@ export function buildReadFilter(ctx: MemoryIsolationContext): MemoryReadFilter {
   return {
     tag_groups: [baselineTagGroup()],
     tags: ['scope:private'],
-    tags_match: 'all_strict',
+    tags_match: 'any_strict',
     dev: false
   }
 }
@@ -298,15 +291,21 @@ export function readFilterFallbackPayload(filter: MemoryReadFilter): {
  */
 export function isVisibleToIsolation(
   tags: readonly string[] | undefined,
-  _filter?: Pick<MemoryReadFilter, 'batchTag'>
+  filter?: Pick<MemoryReadFilter, 'batchTag' | 'dev'>
 ): boolean {
   const list = tags ?? []
-  return !list.includes(EXPERIENCE_WIP_TAG)
+  if (!list.includes(EXPERIENCE_WIP_TAG)) {
+    return true
+  }
+  if (!filter?.dev) {
+    return false
+  }
+  return filter.batchTag !== undefined && list.includes(filter.batchTag)
 }
 
 export function filterVisibleByTags<T extends { tags?: string[] }>(
   items: readonly T[],
-  filter: Pick<MemoryReadFilter, 'batchTag'>
+  filter: Pick<MemoryReadFilter, 'batchTag' | 'dev'>
 ): T[] {
   return items.filter((item) => isVisibleToIsolation(item.tags, filter))
 }
@@ -319,7 +318,9 @@ export function filterLegacyWip<T extends { tags?: string[] }>(
   items: readonly T[],
   batchTag?: string
 ): T[] {
-  return items.filter((item) => isVisibleToIsolation(item.tags, { batchTag }))
+  return items.filter((item) =>
+    isVisibleToIsolation(item.tags, { batchTag, dev: false })
+  )
 }
 
 export function isTagGroupsUnsupportedError(error: unknown): boolean {

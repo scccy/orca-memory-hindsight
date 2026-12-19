@@ -207,6 +207,12 @@ function historylessCtx(scope: MockHostV1Context): MemoryScopeContext {
   }
 }
 
+function baselineHistorylessCtx(): MemoryScopeContext {
+  return historylessCtx(
+    trusted({ runId: null, dispatchId: null, isMainWorktree: true })
+  )
+}
+
 function patchRequests(server: MockHindsightServer) {
   return server.requests.filter((r) => r.method === 'PATCH' && r.path.includes('/documents/'))
 }
@@ -553,7 +559,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect(findDocument(server, bank, oldDoc)?.tags).toContain('wip')
 
     const recalled = await provider.recall({
-      ctx: historylessCtx(mainScope),
+      ctx: baselineHistorylessCtx(),
       query: TOPIC,
       maxItems: 20
     })
@@ -747,7 +753,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect(firstItems.find((i) => i.documentId === docB)?.promotion).toBe('failed')
     expect(findDocument(server, bank, docA)?.tags).not.toContain('wip')
     expect(findDocument(server, bank, docB)?.tags).toContain('wip')
-    expect(recallMarkers(await provider.recall({ ctx: historylessCtx(mainScope), query: TOPIC }))).toEqual([
+    expect(recallMarkers(await provider.recall({ ctx: baselineHistorylessCtx(), query: TOPIC }))).toEqual([
       'JIA'
     ])
     expect((await mainRelay.callTool('experience.list', {})).status).toBe(200)
@@ -766,7 +772,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     ).toEqual(acceptedIds)
     expect(patchRequests(server).length).toBe(patchesBeforeRetry + 1)
     expect(findDocument(server, bank, docB)?.tags).not.toContain('wip')
-    expect(recallMarkers(await provider.recall({ ctx: historylessCtx(mainScope), query: TOPIC }))).toEqual([
+    expect(recallMarkers(await provider.recall({ ctx: baselineHistorylessCtx(), query: TOPIC }))).toEqual([
       'JIA',
       'YI'
     ])
@@ -781,7 +787,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect(patchRequests(server).length).toBe(patchesAfterRetry)
     expect(storedMemories(server, bank).length).toBe(docsAfterRetry)
     expect(
-      recallMarkers(await provider.recall({ ctx: historylessCtx(mainScope), query: TOPIC }))
+      recallMarkers(await provider.recall({ ctx: baselineHistorylessCtx(), query: TOPIC }))
     ).toEqual(['JIA', 'YI'])
   })
 })

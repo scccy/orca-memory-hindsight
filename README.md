@@ -58,7 +58,10 @@ aligned with the fork's memory SPI when updating either side.
    `observation_scopes: [["project:<projectKey>"]]`); development batches (worker dispatch or
    child worktree) are isolated with a per-batch tag (`worktree:<id>:<runId>` or `run:<runId>`)
    plus `wip` and `observation_scopes: [[batchTag]]`, and are promoted into the project scope on
-   acceptance. The official coding bank template is synced additively on bank setup.
+   acceptance. Reads combine the shared baseline with the current worktree's own batch
+   (so a worktree reads its own development memories and the baseline, never another
+   worktree's batch or another `wip` document). The official coding bank template is synced
+   additively on bank setup.
 2. **L3 — project shared knowledge (read-only, native link)**: `Knowledge Bank: kb::proj::<projectKey>`
    Linked natively via `PATCH /v1/default/banks/{bank_id}/config` → `knowledge_banks`, so reflect sees
    authoritative project docs without write contamination.

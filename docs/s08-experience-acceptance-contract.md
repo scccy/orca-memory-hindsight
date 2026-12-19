@@ -121,7 +121,7 @@ provider:<providerId>
 bot:<targetBotId>
 bank:<bankId>
 project:<projectKey>      only when projectKey was present at retain time
-worktree:<worktreeId>     only when worktreeId was present at retain time
+worktree:<worktreeId>:<runId>  batch tag, only when worktreeId was present at retain time
 run:<runId>
 dispatch:<dispatchId>
 wip
@@ -164,6 +164,58 @@ already-patched document and mark it promoted without a second PATCH or any bank
 drift. If no matching document with matching permanent ownership is found, the item fails
 with `DOCUMENT_NOT_FOUND` / `OWNERSHIP_MISMATCH`; the plugin never falls back to another
 Bank, private bank or shared knowledge base.
+
+### 3.1 Ordinary-memory isolation (shared baseline + per-batch development memories)
+
+Ordinary (non-experience) retains are isolated by `resolveIsolation(ctx)`
+(`src/memory-isolation.ts`):
+
+- **Baseline** (main worktree, or a context without a development batch): tags are
+  `scope:private` plus `project:<projectKey>` when the context has a project; no `wip`
+  tag. `observation_scopes` is `[['project:<projectKey>']]` (or `[['scope:private']]`
+  without a project).
+- **Development (dev)** — a dispatch (`runId` + `dispatchId`), or a child worktree
+  (`isMainWorktree === false` with `worktreeId`): the batch tag is
+  `worktree:<worktreeId>:<runId>` (or `run:<runId>` without a worktree); a child worktree
+  without a run id uses `worktree:<worktreeId>:<runId || branch || 'dev'>`. Dev tags are
+  `scope:private`, the batch tag, optional `run:<runId>` / `dispatch:<dispatchId>`, and
+  `wip`; **no `project:<projectKey>` tag is attached** so dev memories never leak into the
+  shared project baseline. `observation_scopes` is `[[batchTag]]`.
+- **Read filter** (`buildReadFilter(ctx)`):
+  - `dev + project`:
+    `tag_groups: [{ or: [ { and: [ { tags: ['project:<k>'], match: 'any_strict' }, { not: { tags: ['wip'], match: 'any' } } ] }, { tags: [batchTag], match: 'any_strict' } ] }]`.
+    The shared baseline (`project:<k>` without `wip`) and the current worktree's own
+    batch (including its `wip` memories) are visible; other worktrees' batches and any
+    stray `wip` documents are not.
+  - `dev` without project: `tags: [batchTag]`, `tags_match: 'any_strict'` (own batch only).
+  - `baseline + project`:
+    `tag_groups: [{ and: [ { tags: ['project:<k>'], match: 'any_strict' }, { not: { tags: ['wip'], match: 'any' } } ] }]`.
+  - `baseline` without project (Bot Home):
+    `tag_groups: [{ and: [ { tags: ['scope:private'], match: 'any_strict' }, { not: { tags: ['wip'], match: 'any' } } ] }]`.
+  - If the server rejects `tag_groups` (400/422), the plugin falls back to the plain
+    `tags`/`tags_match` payload (`dev + project`: `tags: ['project:<k>', batchTag]`,
+    `tags_match: 'any_strict'`; baseline: `[project:<k>]` or `['scope:private']`,
+    `any_strict`) and applies the same visibility rule client-side.
+- **Post-filter** (`isVisibleToIsolation`): in dev mode only entries carrying `wip`
+  **without** the current `batchTag` are dropped; in baseline mode every `wip` entry is
+  dropped. The rule is applied to `recall`, `beforeTurn` injection (reflect / pages /
+  recall), and relayed MCP read results. A rejected/unselected experience is never
+  visible outside its own dev batch even before promotion; after promotion it becomes a
+  permanent `project:<k>` baseline document.
+
+### 3.2 Coding bank template sync
+
+`ensureMemoryBank` additively syncs the official coding-agent bank template
+(`src/coding-bank-template.ts`, aligned with the official Hindsight coding-agents
+plugin) via `POST /v1/default/banks/{bank_id}/import`, falling back to
+`PATCH /v1/default/banks/{bank_id}/config` when import is unavailable. The sync is
+additive: existing user overrides, missions, directives and non-standard strategies are
+never overwritten; only missing template keys are supplied (the plugin synchronizes the
+extraction mode of its own non-`custom` strategies to the configured
+`retainExtractionMode`). Sync is deduplicated per process by
+`endpoint|bankId|extractionMode`; `kb::proj::<projectKey>` knowledge banks are skipped.
+Retain strategy names are now `conversation` (afterTurn) and `document` (write), while
+the extraction mode drives the bank's `retain_extraction_mode`.
 
 ## 4. Operations (`request`)
 
@@ -326,10 +378,14 @@ Repeating the same decision is idempotent. Changing an already-promoted decision
   listed stays `promoted` with `warning: "DOCUMENT_NOT_FOUND"` (never flipped to failed). A
   previously failed accepted item can be retried from a later run using the persisted
   ownership snapshot.
-- The plugin recall/injection paths and relayed read tools hide every memory carrying
-  `wip` (and apply the isolation read filter of §3.1), so rejected/unselected items and
-  not-yet-promoted accepted items are not returned; promoted items remain discoverable
-  by topic from a history-less session within the same authorization scope.
+- The plugin recall/injection paths and relayed read tools apply the isolation read
+  filter of §3.1 and the post-filter: in baseline mode every `wip` memory is hidden; in
+  dev mode the current worktree's own batch (`batchTag`) stays visible while other
+  worktrees' development memories and any stray `wip` documents are hidden. Rejected,
+  unselected and not-yet-promoted accepted experience items are therefore never visible
+  outside the dev batch that produced them; promoted items become permanent
+  `project:<k>` baseline documents and remain discoverable by topic from a history-less
+  session within the same authorization scope.
 
 ### 5.4 Mode (`getMode` / `setMode`)
 
@@ -726,9 +782,11 @@ so an unfinished retain can never be promoted.
   `https://raw.githubusercontent.com/hindsightai/hindsight/v1.3.2/hindsight-api-slim/tests/test_document_tags_partial_patch.py`).
   If an older server rejects this call, promotion fails per document and is retryable.
 - The `wip` filter is implemented in the plugin recall/injection paths and on relayed
-  read tool results, and via `tag_groups` `not wip` clauses where the server supports
-  them. Direct queries outside the plugin boundary need host-side alignment if they must
-  also suppress WIP items.
+  read tool results, and via `tag_groups` clauses where the server supports them: in
+  baseline mode `not wip`; in dev mode the own `batchTag` is OR-ed in so the worktree can
+  read its own development memories (with `wip`) while other batches and stray `wip`
+  documents stay hidden (§3.1). Direct queries outside the plugin boundary need
+  host-side alignment if they must also suppress WIP items.
 - On `ensureMemoryBank` the plugin additively syncs the official coding bank template
   (§3.2) via `POST /v1/default/banks/{bank_id}/import` (fallback `PATCH .../config`).
   Ordinary memories are tagged and scoped per §3.1 (shared baseline + per-batch

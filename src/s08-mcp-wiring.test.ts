@@ -957,7 +957,9 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(afterPartialById.get(ding)?.decision).toBe('unselected')
 
     const historyless = {
-      ...mockHostV1ToMemoryScopeContext(scope),
+      ...mockHostV1ToMemoryScopeContext(
+        trusted({ runId: null, dispatchId: null, isMainWorktree: true })
+      ),
       sessionId: 'historyless-topic-session',
       lineageRootId: 'historyless-topic-session'
     }

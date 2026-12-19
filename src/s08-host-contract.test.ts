@@ -588,6 +588,82 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     expect(okPayload(unicodeResult).mode).toBe('bot')
   })
 
+  it('S08-MCP-AC3 branch mirror header: slash and non-ASCII branch names are percent-decoded before comparison', async () => {
+    const slashBranch = 'feat/memory-isolation'
+    const slashScope = trusted({ branch: slashBranch })
+    const slashRelay = await attachRelay(slashScope)
+    expect(
+      okPayload(await slashRelay.callTool('experience.getMode', {}, { mirror: 'match' })).mode
+    ).toBe('bot')
+    // The authoritative scope JSON carries the raw branch; the mirror header is
+    // percent-encoded exactly like the Orca host's encodeURIComponent(ctx.branch).
+    const encodedSlashScope = JSON.stringify(slashScope)
+    expect(encodedSlashScope).toContain(slashBranch)
+    const slashHeaders = {
+      [MOCK_MIRROR_HEADERS.worktreeId]: encodeURIComponent(slashScope.worktreeId!),
+      [MOCK_MIRROR_HEADERS.runId]: encodeURIComponent(slashScope.runId!),
+      [MOCK_MIRROR_HEADERS.dispatchId]: encodeURIComponent(slashScope.dispatchId!),
+      [MOCK_MIRROR_HEADERS.callerKind]: encodeURIComponent(slashScope.caller!.kind),
+      [MOCK_MIRROR_HEADERS.callerId]: encodeURIComponent(slashScope.caller!.id),
+      [MOCK_MIRROR_HEADERS.branch]: encodeURIComponent(slashBranch)
+    }
+    expect(
+      okPayload(
+        await slashRelay.callTool(
+          'experience.getMode',
+          {},
+          { scope: encodedSlashScope, mirror: 'omit', headers: slashHeaders }
+        )
+      ).mode
+    ).toBe('bot')
+    // A different branch in the mirror header is still rejected.
+    expect(
+      errorPayload(
+        await slashRelay.callTool(
+          'experience.getMode',
+          {},
+          {
+            scope: encodedSlashScope,
+            mirror: 'omit',
+            headers: {
+              ...slashHeaders,
+              [MOCK_MIRROR_HEADERS.branch]: encodeURIComponent('feat/other-branch')
+            }
+          }
+        )
+      ).code
+    ).toBe('INVALID_HOST_CONTEXT')
+
+    const cjkBranch = '功能/隔离分支'
+    const cjkScope = trusted({ branch: cjkBranch })
+    const cjkRelay = await attachRelay(cjkScope)
+    // HTTP headers are ASCII-only, so the host scope JSON escapes non-ASCII
+    // characters; parsing yields the raw branch string while the mirror header
+    // stays percent-encoded.
+    const cjkScopeHeader = JSON.stringify(cjkScope).replace(
+      /[^\x00-\x7f]/g,
+      (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+    )
+    expect(cjkScopeHeader).not.toContain(cjkBranch)
+    const cjkHeaders = {
+      [MOCK_MIRROR_HEADERS.worktreeId]: encodeURIComponent(cjkScope.worktreeId!),
+      [MOCK_MIRROR_HEADERS.runId]: encodeURIComponent(cjkScope.runId!),
+      [MOCK_MIRROR_HEADERS.dispatchId]: encodeURIComponent(cjkScope.dispatchId!),
+      [MOCK_MIRROR_HEADERS.callerKind]: encodeURIComponent(cjkScope.caller!.kind),
+      [MOCK_MIRROR_HEADERS.callerId]: encodeURIComponent(cjkScope.caller!.id),
+      [MOCK_MIRROR_HEADERS.branch]: encodeURIComponent(cjkBranch)
+    }
+    expect(
+      okPayload(
+        await cjkRelay.callTool(
+          'experience.getMode',
+          {},
+          { scope: cjkScopeHeader, mirror: 'omit', headers: cjkHeaders }
+        )
+      ).mode
+    ).toBe('bot')
+  })
+
   it('S08-MCP-AC4 mode switch: only an authenticated user with write permission and independent trusted config permission may switch modes; Bot/Worker/unauthorized users are rejected', async () => {
     const providerNoSwitch = provider
     const providerWithSwitch = makeProvider({

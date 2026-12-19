@@ -1964,6 +1964,8 @@ export class ExperienceMcpHttpServer {
     for (const entry of mirrorEntries) {
       let decoded: string
       try {
+        // Mirror headers are percent-encoded by the host (e.g. branch names with `/` or
+        // non-ASCII characters); decode before comparing with the raw scope JSON.
         decoded = decodeURIComponent(entry.value)
       } catch {
         return {

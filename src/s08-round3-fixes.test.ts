@@ -370,7 +370,77 @@ describe('S08 round 3 fixes', () => {
       expect(childMemory!.observationScopes).toEqual([['worktree:W2:feat/child']])
     })
 
-    it('keeps wip documents out of beforeTurn injection (reflect and recall) and out of MCP proxy reads', async () => {
+    it('builds read filters: dev+project sees baseline plus own batch, dev without project only its batch, baseline hides all wip', () => {
+      const dev = buildReadFilter({
+        projectKey: PROJECT,
+        worktreeId: WORKTREE,
+        runId: RUN,
+        dispatchId: DISPATCH
+      })
+      expect(dev.dev).toBe(true)
+      expect(dev.batchTag).toBe(`worktree:${WORKTREE}:${RUN}`)
+      expect(dev.tags).toEqual([`project:${PROJECT}`, `worktree:${WORKTREE}:${RUN}`])
+      expect(dev.tags_match).toBe('any_strict')
+      expect(dev.tag_groups).toEqual([
+        {
+          or: [
+            {
+              and: [
+                { tags: [`project:${PROJECT}`], match: 'any_strict' },
+                { not: { tags: ['wip'], match: 'any' } }
+              ]
+            },
+            { tags: [`worktree:${WORKTREE}:${RUN}`], match: 'any_strict' }
+          ]
+        }
+      ])
+
+      const devNoProject = buildReadFilter({
+        projectKey: null as unknown as undefined,
+        worktreeId: WORKTREE,
+        runId: RUN,
+        dispatchId: DISPATCH
+      })
+      expect(devNoProject).toMatchObject({
+        dev: true,
+        tags: [`worktree:${WORKTREE}:${RUN}`],
+        tags_match: 'any_strict',
+        batchTag: `worktree:${WORKTREE}:${RUN}`
+      })
+      expect(devNoProject.tag_groups).toBeUndefined()
+
+      const baselineProject = buildReadFilter({ projectKey: PROJECT })
+      expect(baselineProject).toMatchObject({
+        dev: false,
+        tags: [`project:${PROJECT}`],
+        tags_match: 'any_strict'
+      })
+      expect(baselineProject.tag_groups).toEqual([
+        {
+          and: [
+            { tags: [`project:${PROJECT}`], match: 'any_strict' },
+            { not: { tags: ['wip'], match: 'any' } }
+          ]
+        }
+      ])
+
+      const botHome = buildReadFilter({})
+      expect(botHome).toMatchObject({
+        dev: false,
+        tags: ['scope:private'],
+        tags_match: 'any_strict'
+      })
+      expect(botHome.tag_groups).toEqual([
+        {
+          and: [
+            { tags: ['scope:private'], match: 'any_strict' },
+            { not: { tags: ['wip'], match: 'any' } }
+          ]
+        }
+      ])
+    })
+
+    it('shows the current worktree its own dev batch plus the shared baseline, while hiding other batches and stray wip documents', async () => {
       const bankId = bankFor(TARGET_BOT)
       server.seedDocument(bankId, {
         documentId: 'baseline-doc',
@@ -379,7 +449,7 @@ describe('S08 round 3 fixes', () => {
       })
       server.seedDocument(bankId, {
         documentId: 'own-batch-wip',
-        content: 'STALE-WIP-MARKER',
+        content: 'OWN-BATCH-MARKER',
         tags: [
           'scope:private',
           `worktree:${WORKTREE}:${RUN}`,
@@ -392,6 +462,11 @@ describe('S08 round 3 fixes', () => {
         documentId: 'other-batch-wip',
         content: 'OTHER-BATCH-MARKER',
         tags: ['scope:private', `worktree:${WORKTREE}:R2`, 'run:R2', 'dispatch:D2', 'wip']
+      })
+      server.seedDocument(bankId, {
+        documentId: 'rogue-project-wip',
+        content: 'ROGUE-WIP-MARKER',
+        tags: ['scope:private', `project:${PROJECT}`, 'wip']
       })
 
       const forwardedBodies: Record<string, unknown>[] = []
@@ -419,13 +494,27 @@ describe('S08 round 3 fixes', () => {
                             tags: ['scope:private', `project:${PROJECT}`]
                           },
                           {
-                            id: 'mem-wip',
-                            content: 'STALE-WIP-MARKER',
+                            id: 'mem-own-wip',
+                            content: 'OWN-BATCH-MARKER',
                             tags: [
                               'scope:private',
                               `worktree:${WORKTREE}:${RUN}`,
                               'wip'
                             ]
+                          },
+                          {
+                            id: 'mem-other-wip',
+                            content: 'OTHER-BATCH-MARKER',
+                            tags: [
+                              'scope:private',
+                              `worktree:${WORKTREE}:R2`,
+                              'wip'
+                            ]
+                          },
+                          {
+                            id: 'mem-rogue-wip',
+                            content: 'ROGUE-WIP-MARKER',
+                            tags: ['scope:private', `project:${PROJECT}`, 'wip']
                           }
                         ]
                       })
@@ -452,8 +541,9 @@ describe('S08 round 3 fixes', () => {
         timeoutMs: 2000
       })
       expect(reflectTurn?.formattedContext ?? '').toContain('BASE-ONLY-MARKER')
-      expect(reflectTurn?.formattedContext ?? '').not.toContain('STALE-WIP-MARKER')
+      expect(reflectTurn?.formattedContext ?? '').toContain('OWN-BATCH-MARKER')
       expect(reflectTurn?.formattedContext ?? '').not.toContain('OTHER-BATCH-MARKER')
+      expect(reflectTurn?.formattedContext ?? '').not.toContain('ROGUE-WIP-MARKER')
       const reflectRequest = server.requests.find(
         (r) => r.method === 'POST' && r.path.endsWith('/reflect')
       )
@@ -464,8 +554,9 @@ describe('S08 round 3 fixes', () => {
       const recallResult = await provider.recall({ ctx, query: 'MARKER' })
       const recallText = recallResult.items.map((item) => item.content).join('\n')
       expect(recallText).toContain('BASE-ONLY-MARKER')
-      expect(recallText).not.toContain('STALE-WIP-MARKER')
+      expect(recallText).toContain('OWN-BATCH-MARKER')
       expect(recallText).not.toContain('OTHER-BATCH-MARKER')
+      expect(recallText).not.toContain('ROGUE-WIP-MARKER')
 
       const relay = new MockHostRelay(
         (await provider.getSessionMcpConfig(ctx))!,
@@ -478,7 +569,9 @@ describe('S08 round 3 fixes', () => {
       }
       const text = rpc.result?.content?.[0]?.text ?? ''
       expect(text).toContain('BASE-ONLY-MARKER')
-      expect(text).not.toContain('STALE-WIP-MARKER')
+      expect(text).toContain('OWN-BATCH-MARKER')
+      expect(text).not.toContain('OTHER-BATCH-MARKER')
+      expect(text).not.toContain('ROGUE-WIP-MARKER')
       expect(forwardedBodies).toHaveLength(1)
       const forwardedArgs = forwardedBodies[0]!.arguments as Record<string, unknown>
       expect(forwardedArgs.tag_groups).toBeDefined()
@@ -486,7 +579,7 @@ describe('S08 round 3 fixes', () => {
       expect(buildReadFilter({ projectKey: PROJECT, worktreeId: WORKTREE, runId: RUN, dispatchId: DISPATCH }).tags_match).toBeDefined()
     })
 
-    it('falls back to tags/tags_match and still post-filters wip when the server rejects tag_groups', async () => {
+    it('falls back to tags/tags_match in dev+project while keeping own batch visible and post-filtering other/rogue wip', async () => {
       const bankId = bankFor(TARGET_BOT)
       server.seedDocument(bankId, {
         documentId: 'fallback-base',
@@ -497,6 +590,16 @@ describe('S08 round 3 fixes', () => {
         documentId: 'fallback-wip',
         content: 'FALLBACK-WIP-MARKER',
         tags: ['scope:private', `worktree:${WORKTREE}:${RUN}`, 'wip']
+      })
+      server.seedDocument(bankId, {
+        documentId: 'fallback-other-wip',
+        content: 'FALLBACK-OTHER-WIP-MARKER',
+        tags: ['scope:private', `worktree:${WORKTREE}:R2`, 'wip']
+      })
+      server.seedDocument(bankId, {
+        documentId: 'fallback-rogue-wip',
+        content: 'FALLBACK-ROGUE-WIP-MARKER',
+        tags: ['scope:private', `project:${PROJECT}`, 'wip']
       })
       let rejectedTagGroups = 0
       const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -522,7 +625,9 @@ describe('S08 round 3 fixes', () => {
       const result = await provider.recall({ ctx, query: 'MARKER' })
       const text = result.items.map((item) => item.content).join('\n')
       expect(text).toContain('FALLBACK-BASE-MARKER')
-      expect(text).not.toContain('FALLBACK-WIP-MARKER')
+      expect(text).toContain('FALLBACK-WIP-MARKER')
+      expect(text).not.toContain('FALLBACK-OTHER-WIP-MARKER')
+      expect(text).not.toContain('FALLBACK-ROGUE-WIP-MARKER')
       const recallRequests = server.requests.filter(
         (r) => r.method === 'POST' && r.path.endsWith('/memories/recall')
       )
@@ -535,6 +640,140 @@ describe('S08 round 3 fixes', () => {
         `worktree:${WORKTREE}:${RUN}`
       ])
       expect(fallbackBody.tags_match).toBe('any_strict')
+    })
+
+    it('isolates parallel worktree batches: Worktree A reads its own dev memory and baseline; Worktree B, main worktree and Bot Home do not', async () => {
+      const bankId = bankFor(TARGET_BOT)
+      const provider = new HindsightMemoryProvider({ adminConfig: { endpoint } })
+      server.seedDocument(bankId, {
+        documentId: 'shared-baseline',
+        content: 'SHARED-BASELINE-MARKER',
+        tags: ['scope:private', `project:${PROJECT}`]
+      })
+      server.seedDocument(bankId, {
+        documentId: 'bot-home-baseline',
+        content: 'BOT-HOME-BASELINE-MARKER',
+        tags: ['scope:private']
+      })
+      server.seedDocument(bankId, {
+        documentId: 'rogue-wip',
+        content: 'ROGUE-WIP-MARKER',
+        tags: ['scope:private', `project:${PROJECT}`, 'wip']
+      })
+
+      const worktreeA = mockHostV1ToMemoryScopeContext(
+        trusted({
+          worktreeId: 'WA',
+          runId: 'RA',
+          dispatchId: 'DA',
+          sessionId: 'session-a'
+        })
+      )
+      const worktreeB = mockHostV1ToMemoryScopeContext(
+        trusted({
+          worktreeId: 'WB',
+          runId: 'RB',
+          dispatchId: 'DB',
+          sessionId: 'session-b'
+        })
+      )
+      const mainWorktree = mockHostV1ToMemoryScopeContext(
+        trusted({
+          runId: null,
+          dispatchId: null,
+          isMainWorktree: true,
+          sessionId: 'session-main'
+        })
+      )
+      const botHome = mockHostV1ToMemoryScopeContext(
+        trusted({
+          projectKey: null,
+          worktreeId: null,
+          runId: null,
+          dispatchId: null,
+          sessionId: 'session-home'
+        })
+      )
+
+      await provider.afterTurn({
+        ctx: worktreeA,
+        turnId: 'turn-a',
+        messages: [{ role: 'user', text: 'WORKTREE-A-DEV-MARKER' }],
+        outcome: 'success'
+      })
+      await provider.afterTurn({
+        ctx: worktreeB,
+        turnId: 'turn-b',
+        messages: [{ role: 'user', text: 'WORKTREE-B-DEV-MARKER' }],
+        outcome: 'success'
+      })
+
+      const recallText = async (ctx: typeof worktreeA): Promise<string> =>
+        (await provider.recall({ ctx, query: 'MARKER' })).items
+          .map((item) => item.content)
+          .join('\n')
+
+      // Worktree A reads its own dev memory plus the shared baseline, never the
+      // other worktree's batch or stray project-tagged wip documents.
+      const textA = await recallText(worktreeA)
+      expect(textA).toContain('WORKTREE-A-DEV-MARKER')
+      expect(textA).toContain('SHARED-BASELINE-MARKER')
+      expect(textA).not.toContain('WORKTREE-B-DEV-MARKER')
+      expect(textA).not.toContain('ROGUE-WIP-MARKER')
+
+      const reflectA = await provider.beforeTurn({
+        ctx: worktreeA,
+        userText: 'MARKER',
+        timeoutMs: 2000
+      })
+      const injectionA = reflectA?.formattedContext ?? ''
+      expect(injectionA).toContain('WORKTREE-A-DEV-MARKER')
+      expect(injectionA).toContain('SHARED-BASELINE-MARKER')
+      expect(injectionA).not.toContain('WORKTREE-B-DEV-MARKER')
+      expect(injectionA).not.toContain('ROGUE-WIP-MARKER')
+
+      // Worktree B sees its own dev memory and baseline, not A's batch.
+      const textB = await recallText(worktreeB)
+      expect(textB).toContain('WORKTREE-B-DEV-MARKER')
+      expect(textB).toContain('SHARED-BASELINE-MARKER')
+      expect(textB).not.toContain('WORKTREE-A-DEV-MARKER')
+      expect(textB).not.toContain('ROGUE-WIP-MARKER')
+      const reflectB = await provider.beforeTurn({
+        ctx: worktreeB,
+        userText: 'MARKER',
+        timeoutMs: 2000
+      })
+      expect(reflectB?.formattedContext ?? '').toContain('WORKTREE-B-DEV-MARKER')
+      expect(reflectB?.formattedContext ?? '').not.toContain('WORKTREE-A-DEV-MARKER')
+
+      // The main worktree (non-dispatch) sees only the non-wip baseline.
+      const textMain = await recallText(mainWorktree)
+      expect(textMain).toContain('SHARED-BASELINE-MARKER')
+      expect(textMain).not.toContain('WORKTREE-A-DEV-MARKER')
+      expect(textMain).not.toContain('WORKTREE-B-DEV-MARKER')
+      expect(textMain).not.toContain('ROGUE-WIP-MARKER')
+      const reflectMain = await provider.beforeTurn({
+        ctx: mainWorktree,
+        userText: 'MARKER',
+        timeoutMs: 2000
+      })
+      expect(reflectMain?.formattedContext ?? '').toContain('SHARED-BASELINE-MARKER')
+      expect(reflectMain?.formattedContext ?? '').not.toContain('WORKTREE-A-DEV-MARKER')
+
+      // Bot Home (no projectKey) reads scope:private baseline documents, never
+      // any development batch or stray wip document.
+      const textHome = await recallText(botHome)
+      expect(textHome).toContain('BOT-HOME-BASELINE-MARKER')
+      expect(textHome).not.toContain('WORKTREE-A-DEV-MARKER')
+      expect(textHome).not.toContain('WORKTREE-B-DEV-MARKER')
+      expect(textHome).not.toContain('ROGUE-WIP-MARKER')
+      const reflectHome = await provider.beforeTurn({
+        ctx: botHome,
+        userText: 'MARKER',
+        timeoutMs: 2000
+      })
+      expect(reflectHome?.formattedContext ?? '').toContain('BOT-HOME-BASELINE-MARKER')
+      expect(reflectHome?.formattedContext ?? '').not.toContain('WORKTREE-A-DEV-MARKER')
     })
   })
 
