@@ -12,10 +12,11 @@ import {
   type HostTrustedContextAdapter
 } from './host-trusted-context.js'
 import type { HindsightDocumentListItem } from './hindsight-types.js'
+import { HindsightHttpError } from './hindsight-types.js'
 import { botMemoryBankId } from './bank-scope.js'
+import { EXPERIENCE_WIP_TAG, experienceBatchTag } from './memory-isolation.js'
 
 export const EXPERIENCE_ACCEPTANCE_STORAGE_KEY = 'hindsight.experienceAcceptance.v1'
-export const EXPERIENCE_WIP_TAG = 'wip'
 export const DEFAULT_EXPERIENCE_PROVIDER_ID = 'hindsight'
 
 export const EXPERIENCE_DECISION_ACTIONS = ['accept', 'reject'] as const
@@ -65,6 +66,11 @@ export function experienceWorktreeTag(worktreeId: string): string {
   return `worktree:${worktreeId}`
 }
 
+/** Batch tag `worktree:<worktreeId>:<runId>` (or `run:<runId>` without a worktree). */
+export function experienceWorktreeBatchTag(worktreeId: string | undefined, runId: string): string {
+  return experienceBatchTag(worktreeId, runId)
+}
+
 /**
  * Central retain-side ownership tag builder for S08 experiences.
  *
@@ -88,8 +94,15 @@ export function buildExperienceTags(ctx: ExperienceTagContext): string[] {
     experienceProviderTag(providerId),
     `bot:${ctx.targetBotId}`,
     `bank:${bankId}`,
-    ...(ctx.projectKey !== undefined ? [`project:${ctx.projectKey}`] : []),
-    ...(ctx.worktreeId !== undefined ? [experienceWorktreeTag(ctx.worktreeId)] : []),
+    // Development documents never carry the shared project tag: the project
+    // tag is added atomically at promote time. Project-scope documents keep it
+    // because their scope tag requires it.
+    ...(scope === 'project' && ctx.projectKey !== undefined
+      ? [`project:${ctx.projectKey}`]
+      : []),
+    ...(ctx.worktreeId !== undefined
+      ? [experienceBatchTag(ctx.worktreeId, ctx.runId)]
+      : []),
     experienceRunTag(ctx.runId),
     experienceDispatchTag(ctx.dispatchId),
     EXPERIENCE_WIP_TAG
@@ -112,6 +125,7 @@ export type ExperienceAcceptanceErrorCode =
   | 'MODE_SWITCH_UNAUTHORIZED'
   | 'MODE_MISMATCH'
   | 'OWNERSHIP_MISMATCH'
+  | 'NOT_READY'
   | 'ALREADY_PROMOTED'
   | 'UNSUPPORTED_OPERATION'
 
@@ -179,6 +193,7 @@ export type ExperiencePromotionItemResult = {
   decision: 'accepted'
   promotion: 'promoted' | 'failed'
   promotionError?: string
+  warning?: string
   writeStatus?: ExperienceWriteStatus
 }
 
@@ -197,11 +212,29 @@ export type ExperienceModeResult = {
   mode: AcceptanceMode
 }
 
+export type ExperienceDiscardItemResult = {
+  documentId: string
+  decision: 'rejected'
+  status: 'discarded' | 'failed'
+  error?: string
+}
+
+export type ExperienceDiscardResult = {
+  ok: true
+  bankId: string
+  dispatchId: string
+  runId: string
+  hasFailures: boolean
+  allDiscarded: boolean
+  items: ExperienceDiscardItemResult[]
+}
+
 export type ExperienceAcceptanceRequest =
   | { op: 'list' }
   | { op: 'state' }
   | { op: 'decide'; documentId: string; decision: ExperienceDecisionAction }
   | { op: 'promote' }
+  | { op: 'discard'; documentId?: string }
   | { op: 'getMode' }
   | { op: 'setMode'; mode: AcceptanceMode }
 
@@ -209,6 +242,7 @@ export type ExperienceAcceptanceResponse =
   | ExperienceCandidateListResult
   | ExperienceDecisionResult
   | ExperiencePromotionResult
+  | ExperienceDiscardResult
   | ExperienceModeResult
   | ExperienceAcceptanceFailure
 
@@ -253,6 +287,8 @@ export type HindsightExperienceAcceptanceOptions = {
   storageKey?: string
   adapter?: HostTrustedContextAdapter
   modeSwitch?: ExperienceModeSwitchPolicy
+  /** Bounded retry policy for NOT_READY / WRITE_INCOMPLETE promote retries. */
+  promotionRetry?: { attempts?: number; delayMs?: number }
 }
 
 type PersistedDecision = {
@@ -438,6 +474,15 @@ function parseRequest(raw: unknown): ExperienceAcceptanceRequest {
       }
       return { op: 'setMode', mode: raw.mode }
     }
+    case 'discard': {
+      if (raw.documentId !== undefined) {
+        if (typeof raw.documentId !== 'string' || raw.documentId.trim() === '') {
+          throw new ExperienceRejection('INVALID_REQUEST', 'discard documentId must be a non-empty string')
+        }
+        return { op: 'discard', documentId: raw.documentId.trim() }
+      }
+      return { op: 'discard' }
+    }
     default:
       throw new ExperienceRejection(
         'UNSUPPORTED_OPERATION',
@@ -503,7 +548,13 @@ function parseCandidateOwnership(
   const projectTags = collectTagValues(tags, 'project:')
   let projectKey: string | undefined
   if (ctx.projectKey !== undefined) {
-    if (projectTags.length !== 1 || projectTags[0] !== ctx.projectKey) {
+    // Development documents no longer carry `project:<key>` (it is added at
+    // promote time); legacy development documents still carry it. Accept
+    // zero project tags or exactly the current project key.
+    if (
+      projectTags.length > 1 ||
+      (projectTags.length === 1 && projectTags[0] !== ctx.projectKey)
+    ) {
       return null
     }
     projectKey = ctx.projectKey
@@ -513,7 +564,13 @@ function parseCandidateOwnership(
   const worktreeTags = collectTagValues(tags, 'worktree:')
   let worktreeId: string | undefined
   if (ctx.worktreeId !== undefined) {
-    if (worktreeTags.length !== 1 || worktreeTags[0] !== ctx.worktreeId) {
+    // Accept the new batch-scoped tag `worktree:<id>:<run>` and the legacy
+    // `worktree:<id>` tag from historical documents.
+    if (
+      worktreeTags.length !== 1 ||
+      (worktreeTags[0] !== `${ctx.worktreeId}:${ctx.runId}` &&
+        worktreeTags[0] !== ctx.worktreeId)
+    ) {
       return null
     }
     worktreeId = ctx.worktreeId
@@ -647,21 +704,36 @@ function ownershipEquals(a: ExperienceOwnership, b: ExperienceOwnership): boolea
 }
 
 function isWriteComplete(doc: HindsightDocumentListItem): boolean {
-  if (doc.text_length !== undefined && doc.text_length <= 0) {
+  // Missing write-progress fields means the server has not reported the
+  // document as written yet: default to pending, never assume complete.
+  if (doc.text_length === undefined || doc.memory_unit_count === undefined) {
     return false
   }
-  if (doc.memory_unit_count !== undefined && doc.memory_unit_count <= 0) {
-    return false
-  }
-  return true
+  return doc.text_length > 0 && doc.memory_unit_count > 0
 }
 
-function promotionRemovalTags(ctx: HostTrustedContext): string[] {
-  return [
-    EXPERIENCE_WIP_TAG,
-    experienceRunTag(ctx.runId),
-    ...(ctx.worktreeId !== undefined ? [experienceWorktreeTag(ctx.worktreeId)] : [])
-  ]
+function promotionRemovalTags(ownership: Pick<ExperienceOwnership, 'runId' | 'worktreeId'>): string[] {
+  const tags = [EXPERIENCE_WIP_TAG, experienceRunTag(ownership.runId)]
+  if (ownership.worktreeId !== undefined) {
+    tags.push(experienceBatchTag(ownership.worktreeId, ownership.runId))
+    const legacy = experienceWorktreeTag(ownership.worktreeId)
+    if (!tags.includes(legacy)) {
+      tags.push(legacy)
+    }
+  }
+  return tags
+}
+
+function promotionAddTags(ownership: Pick<ExperienceOwnership, 'projectKey'>): string[] {
+  return ownership.projectKey !== undefined ? [`project:${ownership.projectKey}`] : []
+}
+
+function promotionObservationScopes(
+  ownership: Pick<ExperienceOwnership, 'projectKey'>
+): string[][] {
+  return ownership.projectKey !== undefined
+    ? [[`project:${ownership.projectKey}`]]
+    : [['scope:private']]
 }
 
 export class HindsightExperienceAcceptance {
@@ -674,6 +746,8 @@ export class HindsightExperienceAcceptance {
   private readonly storage: HindsightOutboxStorage
   private readonly adapter: HostTrustedContextAdapter
   private readonly modeSwitch?: ExperienceModeSwitchPolicy
+  private readonly promotionRetryAttempts: number
+  private readonly promotionRetryDelayMs: number
 
   constructor(options: HindsightExperienceAcceptanceOptions) {
     this.client = options.client
@@ -689,6 +763,8 @@ export class HindsightExperienceAcceptance {
     this.storageKey = options.storageKey ?? EXPERIENCE_ACCEPTANCE_STORAGE_KEY
     this.adapter = options.adapter ?? createHostTrustedContextAdapter()
     this.modeSwitch = options.modeSwitch
+    this.promotionRetryAttempts = Math.max(1, Math.floor(options.promotionRetry?.attempts ?? 4))
+    this.promotionRetryDelayMs = Math.max(0, Math.floor(options.promotionRetry?.delayMs ?? 200))
   }
 
   async handleHostCall(
@@ -712,6 +788,8 @@ export class HindsightExperienceAcceptance {
           return await this.decideInternal(ctx, parsed.documentId, parsed.decision)
         case 'promote':
           return await this.promoteInternal(ctx)
+        case 'discard':
+          return await this.discardInternal(ctx, parsed.documentId)
       }
     } catch (error) {
       if (error instanceof ExperienceRejection) {
@@ -765,6 +843,18 @@ export class HindsightExperienceAcceptance {
     return this.promoteAccepted(trustedContext, options)
   }
 
+  async discardRejected(
+    trustedContext: unknown,
+    input: { documentId?: string } = {},
+    options?: ExperienceAcceptanceCallOptions
+  ): Promise<ExperienceDiscardResult | ExperienceAcceptanceFailure> {
+    return (await this.handleHostCall(
+      trustedContext,
+      { op: 'discard', ...(input.documentId !== undefined ? { documentId: input.documentId } : {}) },
+      options
+    )) as ExperienceDiscardResult | ExperienceAcceptanceFailure
+  }
+
   async getMode(
     trustedContext: unknown,
     options?: ExperienceAcceptanceCallOptions
@@ -809,6 +899,14 @@ export class HindsightExperienceAcceptance {
         }
         case 'experience.decide':
         case 'experience.promote': {
+          const bankId = this.resolveBankIdFor(ctx)
+          const store = await this.readStore()
+          const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
+          this.authorizeReviewer(ctx, ns.mode)
+          this.assertHostModeMatches(ctx, ns.mode)
+          return { ok: true }
+        }
+        case 'experience.discard': {
           const bankId = this.resolveBankIdFor(ctx)
           const store = await this.readStore()
           const ns = this.namespaceFor(store, this.namespaceKey(bankId, ctx.projectKey), false)
@@ -951,7 +1049,9 @@ export class HindsightExperienceAcceptance {
   private async listAllDocuments(bankId: string): Promise<HindsightDocumentListItem[]> {
     const limit = 50
     const seen = new Map<string, HindsightDocumentListItem>()
-    for (let page = 0; page < 20; page++) {
+    // Walk up to 1000 pages (50k documents) instead of the old 1000-document
+    // hard ceiling, stopping on short pages, declared totals or no progress.
+    for (let page = 0; page < 1000; page++) {
       const res = await this.client.listDocuments(bankId, { limit, offset: page * limit })
       const items = res.items ?? []
       let added = 0
@@ -973,6 +1073,21 @@ export class HindsightExperienceAcceptance {
       }
     }
     return [...seen.values()]
+  }
+
+  private async findDocumentById(
+    bankId: string,
+    documentId: string
+  ): Promise<HindsightDocumentListItem | null> {
+    const docs = await this.listAllDocuments(bankId)
+    return docs.find((doc) => doc.id === documentId) ?? null
+  }
+
+  private delay(ms: number): Promise<void> {
+    if (ms <= 0) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   private candidateFromDoc(
@@ -1084,15 +1199,19 @@ export class HindsightExperienceAcceptance {
   private checkPersistedOwnership(
     ownership: ExperienceOwnership,
     ctx: HostTrustedContext,
-    privateBankId: string
+    privateBankId: string,
+    opts: { allowCrossRun?: boolean } = {}
   ): 'ok' | 'OWNERSHIP_MISMATCH' | 'UNSUPPORTED_SCOPE' {
     if (
       ownership.providerId !== this.providerId ||
-      ownership.botId !== ctx.targetBotId ||
-      ownership.runId !== ctx.runId ||
-      ownership.dispatchId !== ctx.dispatchId
+      ownership.botId !== ctx.targetBotId
     ) {
       return 'OWNERSHIP_MISMATCH'
+    }
+    if (!opts.allowCrossRun) {
+      if (ownership.runId !== ctx.runId || ownership.dispatchId !== ctx.dispatchId) {
+        return 'OWNERSHIP_MISMATCH'
+      }
     }
     if (ctx.projectKey === undefined) {
       if (ownership.projectKey !== undefined) {
@@ -1101,12 +1220,14 @@ export class HindsightExperienceAcceptance {
     } else if (ownership.projectKey !== ctx.projectKey) {
       return 'OWNERSHIP_MISMATCH'
     }
-    if (ctx.worktreeId === undefined) {
-      if (ownership.worktreeId !== undefined) {
+    if (!opts.allowCrossRun) {
+      if (ctx.worktreeId === undefined) {
+        if (ownership.worktreeId !== undefined) {
+          return 'OWNERSHIP_MISMATCH'
+        }
+      } else if (ownership.worktreeId !== ctx.worktreeId) {
         return 'OWNERSHIP_MISMATCH'
       }
-    } else if (ownership.worktreeId !== ctx.worktreeId) {
-      return 'OWNERSHIP_MISMATCH'
     }
     if (ownership.scope === 'private') {
       return ownership.bankId === privateBankId ? 'ok' : 'OWNERSHIP_MISMATCH'
@@ -1222,6 +1343,20 @@ export class HindsightExperienceAcceptance {
     const items = await this.computeCandidateItems(ctx, bankId, ns)
     const candidate = items.find((item) => item.documentId === documentId)
     if (!candidate) {
+      // Distinguish a document that is not visible yet (retain still in
+      // flight / not yet written) from one that exists but belongs to another
+      // owner. Rejecting with NOT_READY asks the reviewer to retry later.
+      const scanned = await this.scanBankDocuments(ctx, bankId)
+      const existsSomewhere = scanned.some(({ docs }) =>
+        docs.some((doc) => doc.id === documentId)
+      )
+      if (!existsSomewhere) {
+        throw new ExperienceRejection(
+          'NOT_READY',
+          `Document '${documentId}' is not yet visible in dispatch '${ctx.dispatchId}'; wait for retain to finish and retry`,
+          documentId
+        )
+      }
       throw new ExperienceRejection(
         'OWNERSHIP_MISMATCH',
         `Document is not a pending experience of dispatch '${ctx.dispatchId}' in this run/worktree/bank`,
@@ -1271,6 +1406,71 @@ export class HindsightExperienceAcceptance {
       decidedAt: now
     }
     return { ok: true, mode, item: updated }
+  }
+
+  private async discardInternal(
+    ctx: HostTrustedContext,
+    documentId?: string
+  ): Promise<ExperienceDiscardResult> {
+    const bankId = this.resolveBankIdFor(ctx)
+    const store = await this.readStore()
+    const key = this.namespaceKey(bankId, ctx.projectKey)
+    const ns = this.namespaceFor(store, key, false)
+    this.authorizeReviewer(ctx, ns.mode)
+    this.assertHostModeMatches(ctx, ns.mode)
+    const targets = Object.entries(ns.decisions)
+      .filter(
+        ([id, entry]) =>
+          entry.decision === 'rejected' && (documentId === undefined || id === documentId)
+      )
+      .sort(([a], [b]) => a.localeCompare(b))
+    if (documentId !== undefined && targets.length === 0) {
+      const existing = ns.decisions[documentId]
+      if (!existing) {
+        throw new ExperienceRejection(
+          'INVALID_REQUEST',
+          `Document '${documentId}' has no persisted acceptance decision in this namespace`,
+          documentId
+        )
+      }
+      throw new ExperienceRejection(
+        'INVALID_REQUEST',
+        `Document '${documentId}' is not a rejected experience; only rejected experiences can be discarded`,
+        documentId
+      )
+    }
+    const mutableNs = this.namespaceFor(store, key, true)
+    const items: ExperienceDiscardItemResult[] = []
+    for (const [id, entry] of targets) {
+      const ownership = entry.ownership
+      const ownershipError = this.checkPersistedOwnership(ownership, ctx, bankId, {
+        allowCrossRun: true
+      })
+      if (ownershipError !== 'ok') {
+        items.push({ documentId: id, decision: 'rejected', status: 'failed', error: ownershipError })
+        continue
+      }
+      try {
+        await this.client.deleteDocument(ownership.bankId, id)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        items.push({ documentId: id, decision: 'rejected', status: 'failed', error: message })
+        continue
+      }
+      delete mutableNs.decisions[id]
+      await this.writeStore(store)
+      items.push({ documentId: id, decision: 'rejected', status: 'discarded' })
+    }
+    const hasFailures = items.some((item) => item.status === 'failed')
+    return {
+      ok: true,
+      bankId,
+      dispatchId: ctx.dispatchId,
+      runId: ctx.runId,
+      hasFailures,
+      allDiscarded: !hasFailures,
+      items
+    }
   }
 
   private async promoteInternal(ctx: HostTrustedContext): Promise<ExperiencePromotionResult> {
@@ -1323,7 +1523,9 @@ export class HindsightExperienceAcceptance {
       }
       const candidate = candidateById.get(documentId)
       const ownership = persisted.ownership
-      const ownershipError = this.checkPersistedOwnership(ownership, ctx, bankId)
+      const ownershipError = this.checkPersistedOwnership(ownership, ctx, bankId, {
+        allowCrossRun: persisted.promotion === 'failed'
+      })
       if (ownershipError !== 'ok') {
         await failItem(persisted, documentId, ownershipError, candidate?.writeStatus)
         continue
@@ -1331,7 +1533,16 @@ export class HindsightExperienceAcceptance {
       const located = allDocs.get(`${ownership.bankId}\u0000${documentId}`)
       if (persisted.promotion === 'promoted') {
         if (!located) {
-          await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND', candidate?.writeStatus)
+          // A previously promoted document that is temporarily not listed
+          // (server-side eventual consistency or transient listing error) must
+          // not be demoted back to failed: keep the promoted state and warn.
+          results.push({
+            documentId,
+            decision: 'accepted',
+            promotion: 'promoted',
+            warning: 'DOCUMENT_NOT_FOUND',
+            writeStatus: candidate?.writeStatus ?? 'complete'
+          })
           continue
         }
         const permanent = parsePermanentOwnership(
@@ -1352,7 +1563,28 @@ export class HindsightExperienceAcceptance {
         })
         continue
       }
-      if (!candidate) {
+      let active = candidate
+      if (!active && located) {
+        // Retry an accepted document whose original run differs from the
+        // current trusted context (failed promotions from an earlier run).
+        const syntheticCtx: HostTrustedContext = {
+          ...ctx,
+          runId: ownership.runId,
+          dispatchId: ownership.dispatchId,
+          worktreeId: ownership.worktreeId,
+          projectKey: ownership.projectKey
+        }
+        const retryOwnership = parseCandidateOwnership(
+          syntheticCtx,
+          this.providerId,
+          located.bankId,
+          located.doc.tags ?? []
+        )
+        if (retryOwnership && ownershipEquals(retryOwnership, ownership)) {
+          active = this.candidateFromDoc(ownership, located.doc, persisted)
+        }
+      }
+      if (!active) {
         if (!located) {
           await failItem(persisted, documentId, 'DOCUMENT_NOT_FOUND')
           continue
@@ -1372,7 +1604,8 @@ export class HindsightExperienceAcceptance {
           locatedTags.includes(EXPERIENCE_WIP_TAG) ||
           locatedTags.includes(experienceRunTag(ownership.runId)) ||
           (ownership.worktreeId !== undefined &&
-            locatedTags.includes(experienceWorktreeTag(ownership.worktreeId)))
+            (locatedTags.includes(experienceBatchTag(ownership.worktreeId, ownership.runId)) ||
+              locatedTags.includes(experienceWorktreeTag(ownership.worktreeId))))
         if (tempTagsStillPresent) {
           await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH')
           continue
@@ -1392,32 +1625,70 @@ export class HindsightExperienceAcceptance {
         })
         continue
       }
-      if (!ownershipEquals(candidate.ownership, ownership)) {
-        await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', candidate.writeStatus)
+      if (candidate && !ownershipEquals(active.ownership, ownership)) {
+        await failItem(persisted, documentId, 'OWNERSHIP_MISMATCH', active.writeStatus)
         continue
       }
       if (ownership.scope === 'private') {
         if (ctx.permissions.botPrivate !== 'rw') {
-          await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
+          await failItem(persisted, documentId, 'PERMISSION_DENIED', active.writeStatus)
           continue
         }
       } else {
         if (ctx.permissions.botProject !== 'rw') {
-          await failItem(persisted, documentId, 'PERMISSION_DENIED', candidate.writeStatus)
+          await failItem(persisted, documentId, 'PERMISSION_DENIED', active.writeStatus)
           continue
         }
       }
-      if (candidate.writeStatus !== 'complete') {
-        await failItem(persisted, documentId, 'WRITE_INCOMPLETE', candidate.writeStatus)
-        continue
+      // Bounded retry/backoff: an async retain may not have finished writing
+      // the document yet (pending write status or a 404 on PATCH).
+      let docState: HindsightDocumentListItem | undefined = located?.doc
+      let writeStatus: ExperienceWriteStatus = active.writeStatus
+      let promotedNow = false
+      let finalError: { code: string; writeStatus?: ExperienceWriteStatus } | undefined
+      for (let attempt = 1; attempt <= this.promotionRetryAttempts; attempt += 1) {
+        if (docState) {
+          writeStatus = isWriteComplete(docState) ? 'complete' : 'pending'
+        }
+        if (writeStatus !== 'complete') {
+          if (attempt < this.promotionRetryAttempts) {
+            await this.delay(this.promotionRetryDelayMs)
+            docState = (await this.findDocumentById(ownership.bankId, documentId)) ?? undefined
+            continue
+          }
+          finalError = { code: 'WRITE_INCOMPLETE', writeStatus }
+          break
+        }
+        try {
+          await this.client.updateDocumentTags(active.bankId, documentId, {
+            removeTags: promotionRemovalTags(ownership),
+            addTags: promotionAddTags(ownership),
+            observationScopes: promotionObservationScopes(ownership)
+          })
+          promotedNow = true
+          break
+        } catch (error) {
+          if (error instanceof HindsightHttpError && error.status === 404) {
+            if (attempt < this.promotionRetryAttempts) {
+              await this.delay(this.promotionRetryDelayMs)
+              docState = (await this.findDocumentById(ownership.bankId, documentId)) ?? undefined
+              continue
+            }
+            finalError = { code: 'NOT_READY', writeStatus }
+            break
+          }
+          const message = error instanceof Error ? error.message : String(error)
+          finalError = { code: message, writeStatus }
+          break
+        }
       }
-      try {
-        await this.client.updateDocumentTags(candidate.bankId, documentId, {
-          removeTags: promotionRemovalTags(ctx)
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        await failItem(persisted, documentId, message, candidate.writeStatus)
+      if (!promotedNow) {
+        await failItem(
+          persisted,
+          documentId,
+          finalError?.code ?? 'NOT_READY',
+          finalError?.writeStatus ?? writeStatus
+        )
         continue
       }
       persisted.promotion = 'promoted'
@@ -1428,7 +1699,7 @@ export class HindsightExperienceAcceptance {
         documentId,
         decision: 'accepted',
         promotion: 'promoted',
-        writeStatus: candidate.writeStatus
+        writeStatus
       })
     }
     const hasFailures = results.some((result) => result.promotion === 'failed')

@@ -1,4 +1,5 @@
 import { HindsightKnowledgeClient } from './hindsight-kb-client.js'
+import { syncCodingBankTemplateBestEffort } from './coding-bank-template.js'
 import {
   HindsightTransport,
   isUnroutedNotFound,
@@ -7,6 +8,7 @@ import {
 } from './hindsight-transport.js'
 import type {
   HindsightBankConfigResponse,
+  HindsightBankManifest,
   HindsightBankListResponse,
   HindsightBankSummary,
   HindsightKnowledgeBankResponse,
@@ -30,6 +32,13 @@ import { HindsightHttpError, HindsightUnsupportedCapabilityError } from './hinds
 
 export type { HindsightClientOptions, RequestOptions }
 
+export type EnsureMemoryBankOptions = RequestOptions & {
+  /** Extraction mode that drives the coding bank template when syncing. */
+  extractionMode?: unknown
+  /** Set false to skip additive coding-bank template sync (default true). */
+  syncTemplate?: boolean
+}
+
 export class HindsightHttpClient extends HindsightTransport {
   private readonly kb = new HindsightKnowledgeClient(this)
   private legacyPagesPaths = false
@@ -52,14 +61,20 @@ export class HindsightHttpClient extends HindsightTransport {
     return Array.isArray(res.data) ? res.data : (res.data.banks ?? [])
   }
 
-  async ensureMemoryBank(bankId: string, name?: string, opts: RequestOptions = {}): Promise<void> {
+  async ensureMemoryBank(
+    bankId: string,
+    name?: string,
+    opts: EnsureMemoryBankOptions = {}
+  ): Promise<void> {
     this.guard(bankId, 'write')
     // Preserve existing/legacy banks instead of overwriting name, mission, or metadata via PUT.
     const existing = await this.getBankConfig(bankId, opts)
-    if (existing !== null) {
-      return
+    if (existing === null) {
+      await this.requestJson('PUT', this.bankPath(bankId), name ? { name } : {}, opts)
     }
-    await this.requestJson('PUT', this.bankPath(bankId), name ? { name } : {}, opts)
+    if (opts.syncTemplate !== false) {
+      await syncCodingBankTemplateBestEffort(this, bankId, opts.extractionMode, opts)
+    }
   }
 
   async getBankConfig(
@@ -95,6 +110,45 @@ export class HindsightHttpClient extends HindsightTransport {
       )
     }
     return res.data
+  }
+
+  /** Per-bank config overrides (empty object when the bank has none). */
+  async readBankConfigOverrides(
+    bankId: string,
+    opts: RequestOptions = {}
+  ): Promise<Record<string, unknown> | null> {
+    const config = await this.getBankConfig(bankId, opts)
+    if (config === null) {
+      return null
+    }
+    const overrides = config.overrides
+    return overrides && typeof overrides === 'object' ? overrides : {}
+  }
+
+  /**
+   * Import a bank template manifest (POST /v1/default/banks/{bank_id}/import).
+   * Returns false when the server does not support the import endpoint
+   * (404/405) so callers can fall back to patchBankConfig.
+   */
+  async importBankManifest(
+    bankId: string,
+    manifest: HindsightBankManifest,
+    opts: RequestOptions = {}
+  ): Promise<boolean> {
+    this.guard(bankId, 'write')
+    const res = await this.requestJson<{ success?: boolean }>(
+      'POST',
+      this.bankPath(bankId, '/import'),
+      manifest,
+      { ...opts, tolerateStatuses: [...(opts.tolerateStatuses ?? []), 405] }
+    )
+    if (res.status === 404 || res.status === 405) {
+      return false
+    }
+    if (res.data && typeof res.data === 'object' && res.data.success === false) {
+      return false
+    }
+    return true
   }
 
   async retain(
@@ -194,17 +248,28 @@ export class HindsightHttpClient extends HindsightTransport {
   async updateDocumentTags(
     bankId: string,
     documentId: string,
-    patch: { addTags?: readonly string[]; removeTags?: readonly string[] },
+    patch: {
+      addTags?: readonly string[]
+      removeTags?: readonly string[]
+      observationScopes?: readonly (readonly string[])[]
+    },
     opts: RequestOptions = {}
   ): Promise<{ tags?: string[] }> {
     this.guard(bankId, 'write')
     const path = this.bankPath(bankId, `/documents/${encodeURIComponent(documentId)}`)
-    const payload: { add_tags?: string[]; remove_tags?: string[] } = {}
+    const payload: {
+      add_tags?: string[]
+      remove_tags?: string[]
+      observation_scopes?: string[][]
+    } = {}
     if (patch.addTags && patch.addTags.length > 0) {
       payload.add_tags = [...patch.addTags]
     }
     if (patch.removeTags && patch.removeTags.length > 0) {
       payload.remove_tags = [...patch.removeTags]
+    }
+    if (patch.observationScopes && patch.observationScopes.length > 0) {
+      payload.observation_scopes = patch.observationScopes.map((scope) => [...scope])
     }
     const res = await this.requestJson<{ success?: boolean; tags?: string[] }>(
       'PATCH',

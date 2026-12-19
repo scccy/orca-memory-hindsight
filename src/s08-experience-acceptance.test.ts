@@ -369,7 +369,7 @@ describe('S08 experience acceptance (plugin side)', () => {
         'OWNERSHIP_MISMATCH'
       )
       expect(requireFailure(await host.decide(trusted(), otherBot, 'accept')).code).toBe(
-        'OWNERSHIP_MISMATCH'
+        'NOT_READY'
       )
 
       const beforePromote = requireOk(await host.list(trusted()))
@@ -388,7 +388,11 @@ describe('S08 experience acceptance (plugin side)', () => {
         { documentId: jia, decision: 'accepted', promotion: 'promoted', writeStatus: 'complete' }
       ])
       expect(patchRequests().map((r) => r.body)).toEqual([
-        { remove_tags: ['wip', 'run:R1', 'worktree:W1'] }
+        {
+          remove_tags: ['wip', 'run:R1', 'worktree:W1:R1', 'worktree:W1'],
+          add_tags: [`project:${PROJECT}`],
+          observation_scopes: [[`project:${PROJECT}`]]
+        }
       ])
 
       const jiaTags = docTags(jia) ?? []
@@ -400,7 +404,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       )
       for (const untouched of [yi, bing, oldRun, otherDispatch, otherWorktree]) {
         expect(docTags(untouched) ?? []).toEqual(
-          expect.arrayContaining(['wip', 'scope:private', `project:${PROJECT}`])
+          expect.arrayContaining(['wip', 'scope:private'])
         )
       }
       expect(docTags(otherBot, OTHER_BOT) ?? []).toEqual(
@@ -704,7 +708,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       const treeNode = seedExperience(tree, 'one-sided-tree', 'S08-AC21-ONE-SIDED-TREE')
 
       expect(docTags(noTreeNode) ?? []).not.toContain('worktree:W1')
-      expect(docTags(treeNode) ?? []).toContain('worktree:W1')
+      expect(docTags(treeNode) ?? []).toContain('worktree:W1:R1')
       expect(requireOk(await host.list(noTree)).items.map((item) => item.documentId)).toEqual([
         noTreeNode
       ])
@@ -780,7 +784,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       const driftedHost = createMockHostChannel(driftedProvider.experienceAcceptance)
       expect(requireOk(await driftedHost.list(trusted())).items).toEqual([])
       expect(requireFailure(await driftedHost.decide(trusted(), jia, 'accept')).code).toBe(
-        'OWNERSHIP_MISMATCH'
+        'NOT_READY'
       )
       expect(requireOk(await driftedHost.promote(trusted())).items).toEqual([])
       expect(patchRequests()).toHaveLength(1)
@@ -1009,7 +1013,7 @@ describe('S08 experience acceptance (plugin side)', () => {
         expect(docTags(stillWip) ?? []).toContain('wip')
       }
       expect(docTags(yi) ?? []).toEqual(
-        expect.arrayContaining(['wip', 'run:R1', 'worktree:W1', 'dispatch:D1'])
+        expect.arrayContaining(['wip', 'run:R1', 'worktree:W1:R1', 'dispatch:D1'])
       )
 
       const afterPartialList = requireOk(await host.list(trusted()))
@@ -1177,7 +1181,7 @@ describe('S08 experience acceptance (plugin side)', () => {
       expect(docTags(r1Doc) ?? []).not.toContain('wip')
       expect(docTags(r1Doc) ?? []).not.toContain('run:R1')
       expect(docTags(r2Doc) ?? []).toEqual(
-        expect.arrayContaining(['wip', 'run:R2', 'dispatch:D3', 'worktree:W1'])
+        expect.arrayContaining(['wip', 'run:R2', 'dispatch:D3', 'worktree:W1:R2'])
       )
 
       const listR2After = requireOk(await host.list(ctxR2))
@@ -1387,7 +1391,9 @@ describe('S08 experience acceptance (plugin side)', () => {
         writeStatus: 'complete'
       })
       expect(patchRequests()).toHaveLength(1)
-      expect(docTags(yi) ?? []).toEqual(expect.arrayContaining(['wip', 'run:R1', 'worktree:W1']))
+      expect(docTags(yi) ?? []).toEqual(
+        expect.arrayContaining(['wip', 'run:R1', 'worktree:W1:R1'])
+      )
       const deniedList = requireOk(await host.list(projectOnly))
       expect(deniedList.items[0]).toMatchObject({
         documentId: yi,
@@ -1509,7 +1515,11 @@ describe('S08 experience acceptance (plugin side)', () => {
       const patches = patchRequests()
       expect(patches).toHaveLength(3)
       expect(patches[2]?.path).toContain(projectBank)
-      expect(patches[2]?.body).toEqual({ remove_tags: ['wip', 'run:R1', 'worktree:W1'] })
+      expect(patches[2]?.body).toEqual({
+        remove_tags: ['wip', 'run:R1', 'worktree:W1:R1', 'worktree:W1'],
+        add_tags: [`project:${PROJECT}`],
+        observation_scopes: [[`project:${PROJECT}`]]
+      })
       expect(docTagsInBank(projectBank, mappedDoc) ?? []).not.toContain('wip')
       expect(knowledgeSnapshot()).toBe(kbBefore)
       expect(knowledgeBankRequests()).toBe(0)

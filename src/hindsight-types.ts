@@ -52,13 +52,21 @@ export type HindsightVersionResponse = {
   }
 }
 
+export type HindsightTagGroup = Record<string, unknown>
+
 export type HindsightMemoryItemInput = {
   content: string
   context?: string
   document_id?: string
   tags?: string[]
   strategy?: string
-  observation_scopes?: 'per_tag' | 'combined' | 'shared'
+  observation_scopes?:
+    | 'per_tag'
+    | 'combined'
+    | 'shared'
+    | 'all_combinations'
+    | string[]
+    | string[][]
   timestamp?: string
   metadata?: Record<string, string>
   update_mode?: 'append' | 'replace'
@@ -85,6 +93,7 @@ export type HindsightRecallRequest = {
   max_tokens?: number
   tags?: string[]
   tags_match?: 'any' | 'all' | 'any_strict' | 'all_strict' | 'exact'
+  tag_groups?: HindsightTagGroup[]
   trace?: boolean
   query_timestamp?: string
 }
@@ -113,13 +122,14 @@ export type HindsightReflectRequest = {
   max_tokens?: number
   tags?: string[]
   tags_match?: 'any' | 'all' | 'any_strict' | 'all_strict' | 'exact'
+  tag_groups?: HindsightTagGroup[]
   include?: Record<string, unknown>
 }
 
 export type HindsightReflectResponse = {
   text?: string
   based_on?: {
-    memories?: { id?: string; text?: string; type?: string }[]
+    memories?: { id?: string; text?: string; type?: string; tags?: string[] }[]
   }
 }
 
@@ -132,6 +142,13 @@ export type HindsightBankConfigResponse = {
   overrides: Record<string, unknown> & {
     knowledge_banks?: string[] | null
   }
+}
+
+export type HindsightBankManifest = {
+  version: '1'
+  bank: Record<string, unknown>
+  mental_models?: unknown[]
+  directives?: unknown[]
 }
 
 export type HindsightPageTreeNode = {
@@ -155,6 +172,7 @@ export type HindsightPageSearchItem = {
   source_query?: string
   snippet?: string
   score?: number
+  tags?: string[]
 }
 
 export type HindsightPageSearchResponse = {

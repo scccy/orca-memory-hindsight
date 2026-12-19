@@ -8,7 +8,9 @@ export const MOCK_MIRROR_HEADERS = {
   runId: 'x-orca-memory-run-id',
   dispatchId: 'x-orca-memory-dispatch-id',
   callerKind: 'x-orca-memory-caller-kind',
-  callerId: 'x-orca-memory-caller-id'
+  callerId: 'x-orca-memory-caller-id',
+  isMainWorktree: 'x-orca-memory-is-main-worktree',
+  branch: 'x-orca-memory-branch'
 } as const
 
 export type MockRelayAuthOverride = 'valid' | 'omit' | 'wrong' | 'forged'
@@ -69,6 +71,8 @@ export function mockHostV1ToMemoryScopeContext(scope: MockHostV1Context): Memory
     ...(scope.worktreeId !== undefined ? { worktreeId: scope.worktreeId } : {}),
     ...(scope.runId !== undefined ? { runId: scope.runId } : {}),
     ...(scope.dispatchId !== undefined ? { dispatchId: scope.dispatchId } : {}),
+    ...(scope.isMainWorktree !== undefined ? { isMainWorktree: scope.isMainWorktree } : {}),
+    ...(scope.branch !== undefined ? { branch: scope.branch } : {}),
     sessionId: scope.sessionId,
     lineageRootId: scope.lineageRootId,
     sessionRole: scope.sessionRole,
@@ -80,6 +84,12 @@ function mirrorEntries(scope: MockHostV1Context): [string, string][] {
   const entries: [string, string][] = []
   if (scope.worktreeId !== undefined) {
     entries.push([MOCK_MIRROR_HEADERS.worktreeId, scope.worktreeId])
+  }
+  if (scope.isMainWorktree !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.isMainWorktree, String(scope.isMainWorktree)])
+  }
+  if (scope.branch !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.branch, scope.branch])
   }
   if (scope.runId !== undefined) {
     entries.push([MOCK_MIRROR_HEADERS.runId, scope.runId])

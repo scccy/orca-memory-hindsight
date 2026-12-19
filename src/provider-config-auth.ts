@@ -8,6 +8,11 @@ import {
 } from './experience-acceptance.js'
 import { HindsightHttpClient } from './hindsight-client.js'
 import type { HindsightRecallResultItem, HindsightRetainRequest } from './hindsight-types.js'
+import {
+  isolationObservationScopes,
+  isolationRetainTags,
+  resolveIsolation
+} from './memory-isolation.js'
 import type {
   ExtractionMode,
   HindsightAdminConfig,
@@ -24,7 +29,6 @@ import type {
 import {
   buildScopeSourceContext,
   parseCorrectionTopic,
-  resolveScopeTags,
   slugifyTopic
 } from './session-staging.js'
 
@@ -133,13 +137,16 @@ export function buildAfterTurnRetain(
   extractionRaw: unknown,
   ownershipOptions: { providerId?: string; bankId?: string } = {}
 ): HindsightRetainRequest {
-  const extractionMode = parseExtractionMode(extractionRaw)
+  // extractionMode now drives the bank-level retain_extraction_mode sync; the
+  // per-item strategy must be a bank retain_strategy name, not an extraction mode.
+  void extractionRaw
   const ownership = ownershipForRetain(input.ctx, ownershipOptions.providerId)
   const ownershipBankId = ownershipOptions.bankId
   const dispatchScoped = ownership !== null && ownershipBankId !== undefined
   const tags = dispatchScoped
     ? buildExperienceTags({ ...ownership, bankId: ownershipBankId, scope: 'private' })
-    : resolveScopeTags(input.ctx)
+    : isolationRetainTags(input.ctx)
+  const iso = resolveIsolation(input.ctx)
   const documentId = dispatchScoped
     ? experienceDocumentId(ownership, `turn::${input.ctx.sessionId}::${input.turnId}`)
     : `turn::${input.ctx.sessionId}::${input.turnId}`
@@ -152,13 +159,16 @@ export function buildAfterTurnRetain(
         context: buildScopeSourceContext(input.ctx),
         document_id: documentId,
         tags,
-        observation_scopes: 'per_tag',
-        ...(extractionMode ? { strategy: extractionMode } : {}),
+        observation_scopes: isolationObservationScopes(input.ctx),
+        strategy: 'conversation',
         metadata: {
           source: 'orca',
           botId: input.ctx.botId,
           outcome: input.outcome ?? 'completed',
           ...(input.ctx.projectKey ? { projectKey: input.ctx.projectKey } : {}),
+          ...(iso.kind === 'dev'
+            ? { batchTag: iso.batchTag, ...(iso.worktreeId ? { worktreeId: iso.worktreeId } : {}) }
+            : {}),
           ...(dispatchScoped
             ? {
                 providerId: ownership.providerId,
@@ -186,7 +196,8 @@ export function buildWriteRetain(
   const correctionTags = topicSlug ? ['correction', `correction:${topicSlug}`] : []
   const tags = ownership
     ? [...buildExperienceTags({ ...ownership, bankId, scope: 'private' }), ...correctionTags]
-    : resolveScopeTags(input.ctx, topicSlug ? correctionTags : undefined)
+    : isolationRetainTags(input.ctx, topicSlug ? correctionTags : undefined)
+  const iso = resolveIsolation(input.ctx)
   const documentId = input.uri !== undefined
     ? parseUriDocumentId(input.uri, bankId)
     : ownership
@@ -211,7 +222,8 @@ export function buildWriteRetain(
           context: buildScopeSourceContext(input.ctx),
           document_id: documentId,
           tags,
-          observation_scopes: 'per_tag',
+          observation_scopes: isolationObservationScopes(input.ctx),
+          strategy: 'document',
           ...(correctionTopic ? { update_mode: 'replace' as const } : {}),
           metadata: {
             source: 'orca',
@@ -223,6 +235,9 @@ export function buildWriteRetain(
                 ? { scope: 'private' }
                 : {}),
             ...(correctionTopic ? { correctionTopic, supersedes: topicSlug ?? '' } : {}),
+            ...(iso.kind === 'dev'
+              ? { batchTag: iso.batchTag, ...(iso.worktreeId ? { worktreeId: iso.worktreeId } : {}) }
+              : {}),
             ...(ownership
               ? {
                   providerId: ownership.providerId,

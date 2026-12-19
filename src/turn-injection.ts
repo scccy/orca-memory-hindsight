@@ -1,5 +1,11 @@
 import type { HindsightHttpClient } from './hindsight-client.js'
-import { EXPERIENCE_WIP_TAG } from './experience-acceptance.js'
+import {
+  filterVisibleByTags,
+  isTagGroupsUnsupportedError,
+  readFilterFallbackPayload,
+  readFilterPayload,
+  type MemoryReadFilter
+} from './memory-isolation.js'
 import type {
   BeforeTurnOutcomeDetails,
   BeforeTurnStrategy,
@@ -11,37 +17,69 @@ export type TurnInjectionOutcome = {
   degradedState: { degraded: boolean; reason?: string }
 }
 
+function legacyFilter(tags: string[]): MemoryReadFilter {
+  return { tags, tags_match: 'any', dev: false }
+}
+
 async function runInjectionStep(
   client: HindsightHttpClient,
   bankId: string,
   step: BeforeTurnStrategy,
   prompt: string,
-  tags: string[],
+  filter: MemoryReadFilter,
   timeoutMs: number
 ): Promise<string | null> {
   if (step === 'reflect') {
-    const res = await client.reflect(
-      bankId,
-      { query: prompt, budget: 'low', max_tokens: 1536, tags, tags_match: 'any' },
-      { timeoutMs }
-    )
+    const basePayload = { query: prompt, budget: 'low' as const, max_tokens: 1536 }
+    let res
+    try {
+      res = await client.reflect(
+        bankId,
+        { ...basePayload, ...readFilterPayload(filter) },
+        { timeoutMs }
+      )
+    } catch (err) {
+      if (filter.tag_groups && isTagGroupsUnsupportedError(err)) {
+        // Without tag_groups the server cannot exclude foreign wip memories from
+        // a reflect answer, so skip reflect and let recall (with post-filter) run.
+        throw new Error('reflect skipped: server does not support tag_groups isolation filters')
+      }
+      throw err
+    }
+    const basedOn = res?.based_on?.memories ?? []
+    if (basedOn.some((memory) => memory.tags && !filterVisibleByTags([memory], filter).length)) {
+      throw new Error('reflect result referenced memories outside the current isolation scope')
+    }
     return res?.text?.trim() || null
   }
   if (step === 'pages') {
-    const hits = await client.searchPages(bankId, prompt, 3, { timeoutMs })
+    const hits = filterVisibleByTags(await client.searchPages(bankId, prompt, 3, { timeoutMs }), filter)
     if (hits.length === 0) {
       return null
     }
     const lines = hits.map((h) => `- ${h.name}${h.snippet ? `: ${h.snippet.trim()}` : ''}`)
     return `Relevant Knowledge Pages:\n${lines.join('\n')}`
   }
-  const recall = await client.recall(
-    bankId,
-    { query: prompt, budget: 'low', max_tokens: 1536, tags, tags_match: 'any' },
-    { timeoutMs }
-  )
-  const items = (recall.results ?? [])
-    .filter((r) => !(r.tags ?? []).includes(EXPERIENCE_WIP_TAG))
+  const basePayload = { query: prompt, budget: 'low' as const, max_tokens: 1536 }
+  let recall
+  try {
+    recall = await client.recall(
+      bankId,
+      { ...basePayload, ...readFilterPayload(filter) },
+      { timeoutMs }
+    )
+  } catch (err) {
+    if (filter.tag_groups && isTagGroupsUnsupportedError(err)) {
+      recall = await client.recall(
+        bankId,
+        { ...basePayload, ...readFilterFallbackPayload(filter) },
+        { timeoutMs }
+      )
+    } else {
+      throw err
+    }
+  }
+  const items = filterVisibleByTags(recall.results ?? [], filter)
     .map((r) => r.text.trim())
     .filter(Boolean)
   return items.length > 0 ? `Recalled Memories:\n${items.map((t) => `- ${t}`).join('\n')}` : null
@@ -50,7 +88,10 @@ async function runInjectionStep(
 export async function runBeforeTurnFallbackChain(params: {
   client: HindsightHttpClient
   bankId: string
-  tags: string[]
+  /** Legacy tag-only filter (OR match). Ignored when `filter` is supplied. */
+  tags?: string[]
+  /** Shared-baseline / dev-batch isolation read filter. */
+  filter?: MemoryReadFilter
   userText: string
   mode: HindsightInjectMode
   timeoutMs?: number
@@ -60,6 +101,7 @@ export async function runBeforeTurnFallbackChain(params: {
     return { result: null, degradedState: { degraded: false } }
   }
 
+  const filter = params.filter ?? legacyFilter(params.tags ?? [])
   const totalBudgetMs = params.timeoutMs ?? params.defaultTimeoutMs
   const started = performance.now()
   const deadline = started + Math.max(1, totalBudgetMs)
@@ -89,7 +131,7 @@ export async function runBeforeTurnFallbackChain(params: {
         params.bankId,
         step,
         params.userText,
-        params.tags,
+        filter,
         stepBudgetMs
       )
       if (text) {

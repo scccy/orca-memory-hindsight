@@ -8,6 +8,16 @@ import {
   type ExperienceOwnershipContext,
   type HindsightExperienceAcceptance
 } from './experience-acceptance.js'
+import {
+  buildReadFilter,
+  isolationContextFromRawScope,
+  isTagGroupsUnsupportedError,
+  isVisibleToIsolation,
+  isolationObservationScopes,
+  readFilterFallbackPayload,
+  readFilterPayload,
+  type MemoryReadFilter
+} from './memory-isolation.js'
 import type { MemorySessionMcpToolOperation } from './contracts/memory-providers/memory-provider-schemas.js'
 import {
   createHostV1ContextAdapter,
@@ -20,6 +30,7 @@ export const EXPERIENCE_MCP_TOOL_NAMES = [
   'experience.list',
   'experience.decide',
   'experience.promote',
+  'experience.discard',
   'experience.getMode',
   'experience.setMode'
 ] as const
@@ -34,7 +45,9 @@ export const DEFAULT_MIRROR_SCOPE_HEADERS = {
   runId: 'x-orca-memory-run-id',
   dispatchId: 'x-orca-memory-dispatch-id',
   callerKind: 'x-orca-memory-caller-kind',
-  callerId: 'x-orca-memory-caller-id'
+  callerId: 'x-orca-memory-caller-id',
+  isMainWorktree: 'x-orca-memory-is-main-worktree',
+  branch: 'x-orca-memory-branch'
 } as const
 export type MirrorScopeHeaderName = keyof typeof DEFAULT_MIRROR_SCOPE_HEADERS
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18'
@@ -76,6 +89,7 @@ export const EXPERIENCE_MCP_TOOL_OPERATIONS: readonly MemorySessionMcpToolOperat
   { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
   { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
   { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
+  { name: 'experience.discard', access: 'write', scope: 'botPrivate' },
   { name: 'experience.setMode', access: 'write', scope: 'botPrivate' }
 ]
 
@@ -309,6 +323,80 @@ type PluginFailure = {
 const MAX_REQUEST_BYTES = 1024 * 1024
 const ACCEPTANCE_TOOL_SET = new Set<string>(EXPERIENCE_MCP_TOOL_NAMES)
 
+function filterMemoryArrays(value: unknown, filter: MemoryReadFilter): unknown {
+  if (Array.isArray(value)) {
+    let changed = false
+    const next = value.map((item) => {
+      const out = filterMemoryArrays(item, filter)
+      if (out !== item) {
+        changed = true
+      }
+      return out
+    })
+    return changed ? next : value
+  }
+  if (!isRecord(value)) {
+    return value
+  }
+  let changed = false
+  const out: JsonRecord = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if ((key === 'memories' || key === 'results') && Array.isArray(entry)) {
+      const kept = entry.filter((item) => {
+        if (!isRecord(item)) {
+          return true
+        }
+        const tags = Array.isArray(item.tags)
+          ? item.tags.filter((tag): tag is string => typeof tag === 'string')
+          : undefined
+        return isVisibleToIsolation(tags, filter)
+      })
+      if (kept.length !== entry.length) {
+        changed = true
+      }
+      out[key] = kept
+      continue
+    }
+    const next = filterMemoryArrays(entry, filter)
+    if (next !== entry) {
+      changed = true
+    }
+    out[key] = next
+  }
+  return changed ? out : value
+}
+
+/**
+ * Defensive post-filter for proxied upstream recall/reflect results: drop
+ * `wip` memories that do not belong to the caller's current development batch
+ * (or drop all `wip` for baseline scopes). Other payload keys pass through.
+ */
+function filterUpstreamReadResult(result: JsonRecord, filter: MemoryReadFilter): JsonRecord {
+  const content = result.content
+  if (!Array.isArray(content)) {
+    return result
+  }
+  let changed = false
+  const nextContent = content.map((entry) => {
+    if (!isRecord(entry) || entry.type !== 'text' || typeof entry.text !== 'string') {
+      return entry
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(entry.text)
+    } catch {
+      return entry
+    }
+    const filtered = filterMemoryArrays(parsed, filter)
+    if (filtered === parsed) {
+      return entry
+    }
+    changed = true
+    return { ...entry, text: JSON.stringify(filtered) }
+  })
+  return changed ? { ...result, content: nextContent } : result
+}
+
 const ACCEPTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'experience.list',
@@ -340,6 +428,18 @@ const ACCEPTANCE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {},
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'experience.discard',
+    description:
+      'Delete rejected experiences (wip documents) of this namespace that were never promoted; safe to retry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        documentId: { type: 'string', minLength: 1 }
+      },
       additionalProperties: false
     }
   },
@@ -498,7 +598,7 @@ function isLikelyReadToolName(name: string): boolean {
 }
 
 type BuiltRequest = {
-  op: 'list' | 'decide' | 'promote' | 'getMode' | 'setMode'
+  op: 'list' | 'decide' | 'promote' | 'discard' | 'getMode' | 'setMode'
   documentId?: string
   decision?: 'accept' | 'reject'
   mode?: 'bot' | 'human'
@@ -525,6 +625,22 @@ function buildAcceptanceRequest(
     case 'experience.promote': {
       const extra = exactlyKeys([])
       return extra ? { ok: false, message: extra } : { ok: true, request: { op: 'promote' } }
+    }
+    case 'experience.discard': {
+      const extra = exactlyKeys(['documentId'])
+      if (extra) {
+        return { ok: false, message: extra }
+      }
+      if (args.documentId !== undefined) {
+        if (typeof args.documentId !== 'string' || args.documentId.trim() === '') {
+          return {
+            ok: false,
+            message: "tool 'experience.discard' documentId must be a non-empty string"
+          }
+        }
+        return { ok: true, request: { op: 'discard', documentId: args.documentId.trim() } }
+      }
+      return { ok: true, request: { op: 'discard' } }
     }
     case 'experience.getMode': {
       const extra = exactlyKeys([])
@@ -578,6 +694,7 @@ export class ExperienceMcpHttpServer {
   private readonly sessionCredentials = new Map<string, StoredCredential>()
   private readonly revokedTokens = new Set<string>()
   private readonly redactionSecrets = new Set<string>()
+  private readonly usedRetainDocumentIds = new Map<string, Set<string>>()
   private readonly scopeAdapter: HostTrustedContextAdapter
   private readonly mcpPath: string
 
@@ -1318,6 +1435,39 @@ export class ExperienceMcpHttpServer {
       return
     }
     let forwardParams = params
+    let readFilter: MemoryReadFilter | undefined
+    let readFilterInjected = false
+    let callerSpecifiedReadTags = true
+    if (name === 'recall' || name === 'reflect') {
+      const adapted = this.tryAdaptScope(rawScope)
+      const isolationFields = isolationContextFromRawScope(rawScope, this.scopeAdapter.fieldNames)
+      const hasIsolationFields =
+        isolationFields.projectKey !== undefined ||
+        isolationFields.worktreeId !== undefined ||
+        isolationFields.runId !== undefined ||
+        isolationFields.dispatchId !== undefined ||
+        isolationFields.isMainWorktree !== undefined ||
+        isolationFields.branch !== undefined
+      readFilter = adapted
+        ? buildReadFilter(adapted)
+        : hasIsolationFields
+          ? buildReadFilter(isolationFields)
+          : undefined
+      if (readFilter && isRecord(params.arguments)) {
+        const args = { ...params.arguments }
+        callerSpecifiedReadTags =
+          args.tags !== undefined ||
+          args.tags_match !== undefined ||
+          args.tag_groups !== undefined
+        if (
+          !callerSpecifiedReadTags
+        ) {
+          Object.assign(args, readFilterPayload(readFilter))
+          readFilterInjected = true
+        }
+        forwardParams = { ...params, arguments: args }
+      }
+    }
     if (name === 'retain' || name === 'sync_retain') {
       const prepared = this.prepareOwnedRetainParams(rawScope, name, params)
       if (!prepared.ok) {
@@ -1344,37 +1494,79 @@ export class ExperienceMcpHttpServer {
         return
       }
       const fetchImpl = upstream.fetchImpl ?? this.options.fetchImpl ?? fetch
-      const response = await fetchImpl(target.url, {
-        method: 'POST',
-        headers: this.upstreamHeaders(target),
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          method: 'tools/call',
-          params: forwardParams
-        }),
-        signal: AbortSignal.timeout(30_000)
-      })
-      const text = await response.text()
-      if (!response.ok) {
-        this.sendJson(
-          res,
-          200,
-          rpcErrorBody(id, -32000, `Upstream MCP request failed with HTTP ${response.status}`)
-        )
+      const callUpstream = async (
+        bodyParams: JsonRecord
+      ): Promise<
+        | { ok: true; json: JsonRecord }
+        | { ok: false; rpcError: JsonRecord }
+      > => {
+        const response = await fetchImpl(target.url, {
+          method: 'POST',
+          headers: this.upstreamHeaders(target),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: bodyParams
+          }),
+          signal: AbortSignal.timeout(30_000)
+        })
+        const text = await response.text()
+        if (!response.ok) {
+          return {
+            ok: false,
+            rpcError: rpcErrorBody(
+              id,
+              -32000,
+              `Upstream MCP request failed with HTTP ${response.status}`
+            )
+          }
+        }
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          return {
+            ok: false,
+            rpcError: rpcErrorBody(id, -32700, 'Upstream MCP returned invalid JSON')
+          }
+        }
+        if (!isRecord(parsed)) {
+          return {
+            ok: false,
+            rpcError: rpcErrorBody(id, -32603, 'Upstream MCP returned an invalid response')
+          }
+        }
+        return { ok: true, json: parsed }
+      }
+      let call = await callUpstream(forwardParams)
+      if (
+        call.ok &&
+        readFilter &&
+        readFilterInjected &&
+        !callerSpecifiedReadTags &&
+        readFilter.tag_groups &&
+        readFilter.tag_groups.length > 0 &&
+        isRecord(call.json.error) &&
+        isRecord(params.arguments)
+      ) {
+        const message =
+          typeof call.json.error.message === 'string' ? call.json.error.message : ''
+        if (isTagGroupsUnsupportedError(new Error(message))) {
+          // Server does not understand tag_groups: retry once with the
+          // tags/tags_match fallback; the post-filter still drops wip items.
+          const fallbackArgs = {
+            ...params.arguments,
+            ...readFilterFallbackPayload(readFilter)
+          }
+          call = await callUpstream({ ...params, arguments: fallbackArgs })
+        }
+      }
+      if (!call.ok) {
+        this.sendJson(res, 200, call.rpcError)
         return
       }
-      let json: unknown
-      try {
-        json = JSON.parse(text)
-      } catch {
-        this.sendJson(res, 200, rpcErrorBody(id, -32700, 'Upstream MCP returned invalid JSON'))
-        return
-      }
-      if (!isRecord(json)) {
-        this.sendJson(res, 200, rpcErrorBody(id, -32603, 'Upstream MCP returned an invalid response'))
-        return
-      }
+      const json = call.json
       if (isRecord(json.error)) {
         this.sendJson(res, 200, {
           jsonrpc: '2.0',
@@ -1383,7 +1575,11 @@ export class ExperienceMcpHttpServer {
         })
         return
       }
-      this.sendJson(res, 200, rpcResultBody(id, json.result ?? {}))
+      let result: unknown = json.result ?? {}
+      if (readFilter && isRecord(result)) {
+        result = filterUpstreamReadResult(result, readFilter)
+      }
+      this.sendJson(res, 200, rpcResultBody(id, result))
     } catch {
       this.sendJson(res, 200, rpcErrorBody(id, -32000, 'Upstream MCP request failed'))
     }
@@ -1504,6 +1700,19 @@ export class ExperienceMcpHttpServer {
     } else {
       documentSuffix = randomUUID()
     }
+    // Rule: one independently retainable experience, one document_id. A caller
+    // reusing the same document_id inside one dispatch would pack multiple
+    // experiences into one document, so every reuse gets a unique suffix.
+    const retainNamespaceKey = `${this.resolveBankId(adapted.targetBotId)}|${adapted.runId}|${adapted.dispatchId}`
+    let usedDocumentIds = this.usedRetainDocumentIds.get(retainNamespaceKey)
+    if (!usedDocumentIds) {
+      usedDocumentIds = new Set<string>()
+      this.usedRetainDocumentIds.set(retainNamespaceKey, usedDocumentIds)
+    }
+    if (usedDocumentIds.has(documentSuffix)) {
+      documentSuffix = `${documentSuffix}::${randomUUID()}`
+    }
+    usedDocumentIds.add(documentSuffix)
     const ownership: ExperienceOwnershipContext = {
       providerId: this.providerId,
       targetBotId: adapted.targetBotId,
@@ -1545,6 +1754,14 @@ export class ExperienceMcpHttpServer {
       runId: ownership.runId,
       dispatchId: ownership.dispatchId
     }
+    const isolationTagsContext = {
+      ...(adapted.projectKey !== undefined ? { projectKey: adapted.projectKey } : {}),
+      ...(adapted.worktreeId !== undefined ? { worktreeId: adapted.worktreeId } : {}),
+      runId: adapted.runId,
+      dispatchId: adapted.dispatchId,
+      ...(adapted.isMainWorktree !== undefined ? { isMainWorktree: adapted.isMainWorktree } : {}),
+      ...(adapted.branch !== undefined ? { branch: adapted.branch } : {})
+    }
     return {
       ok: true,
       params: {
@@ -1553,6 +1770,7 @@ export class ExperienceMcpHttpServer {
           ...args,
           document_id: experienceDocumentId(ownership, documentSuffix),
           tags: mergedTags,
+          observation_scopes: isolationObservationScopes(isolationTagsContext),
           metadata: {
             ...sanitizedMetadata,
             ...ownershipMetadata
@@ -1771,8 +1989,20 @@ export class ExperienceMcpHttpServer {
         case 'callerId':
           expected = isRecord(rawCaller) ? rawCaller[fieldNames.callerId] : undefined
           break
+        case 'isMainWorktree':
+          expected = raw[fieldNames.isMainWorktree]
+          break
+        case 'branch':
+          expected = raw[fieldNames.branch]
+          break
       }
-      if (typeof expected !== 'string' || expected !== decoded) {
+      const expectedText =
+        typeof expected === 'string'
+          ? expected
+          : typeof expected === 'boolean'
+            ? String(expected)
+            : undefined
+      if (expectedText === undefined || expectedText !== decoded) {
         return {
           ok: false,
           code: 'INVALID_HOST_CONTEXT',

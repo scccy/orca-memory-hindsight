@@ -87,6 +87,7 @@ const DEFAULT_CALLABLE_NAMES = [
   'experience.getMode',
   'experience.decide',
   'experience.promote',
+  'experience.discard',
   'experience.setMode',
   'recall',
   'retain'
@@ -258,7 +259,7 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
       { name: 'recall', access: 'read', scope: 'botPrivate' },
       { name: 'retain', access: 'write', scope: 'botPrivate' }
     ])
-    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(7)
+    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(8)
     expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toEqual(
       DEFAULT_CALLABLE_NAMES.map((name) => ({
         name,
@@ -300,6 +301,7 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
     const names = toolNames(await mainRelay.listTools())
     expect(names).toEqual([
       'experience.decide',
+      'experience.discard',
       'experience.getMode',
       'experience.list',
       'experience.promote',
@@ -457,6 +459,7 @@ describe('S08 callable policy: discovered catalog vs default callable whitelist'
     const mainNames = toolNames(await mainRelay.listTools())
     expect(mainNames).toEqual([
       'experience.decide',
+      'experience.discard',
       'experience.getMode',
       'experience.list',
       'experience.promote',

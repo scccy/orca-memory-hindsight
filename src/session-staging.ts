@@ -10,6 +10,11 @@ import {
   projectKnowledgeBankId,
   resolveEffectiveBankId
 } from './shared-knowledge.js'
+import {
+  isolationObservationScopes,
+  isolationRetainTags,
+  resolveIsolation
+} from './memory-isolation.js'
 
 const CORRECTION_RE = /^Correction:\s*(?:([^\n:]+?)\s*[:\n]|([^\s:]+))/i
 
@@ -99,7 +104,11 @@ export function buildHindsightScopes(
   const bankId = resolveEffectiveBankId(ctx.botId, botConfig)
   const isCustom = isCustomMemoryBankId(ctx.botId, bankId)
   const kbId = ctx.projectKey ? projectKnowledgeBankId(ctx.projectKey) : undefined
-  const tags = resolveScopeTags(ctx)
+  const iso = resolveIsolation(ctx)
+  const tags = iso.kind === 'dev' ? isolationRetainTags(ctx) : resolveScopeTags(ctx)
+  const observationScopes = isolationObservationScopes(ctx)
+    .map((group) => `[${group.map((tag) => `"${tag}"`).join(', ')}]`)
+    .join(', ')
   const kbPermission: MemoryScopeBindingPermission =
     kbId && ctx.permissions.projectShared !== 'none' ? 'ro' : 'none'
   const stagingPermission: MemoryScopeBindingPermission =
@@ -110,10 +119,14 @@ export function buildHindsightScopes(
       id: 'l1-l2-memory-bank',
       label: 'L1+L2 Merged Memory Bank',
       permission: mergeBankPermission(ctx),
-      location: `Bank: ${bankId} [${isCustom ? 'custom/existing bank' : 'default per-bot bank'}] (tags: ${tags.join(', ')}, observation_scopes=per_tag)`,
+      location: `Bank: ${bankId} [${isCustom ? 'custom/existing bank' : 'default per-bot bank'}] (tags: ${tags.join(', ')}, observation_scopes=[${observationScopes}])`,
       description: isCustom
-        ? 'Bound to a custom or existing Hindsight Memory Bank using scope:private and project:<projectKey> tags with observation_scopes="per_tag".'
-        : 'Default auto-created L1+L2 Hindsight Memory Bank using scope:private and project:<projectKey> tags with observation_scopes="per_tag".'
+        ? iso.kind === 'dev'
+          ? 'Bound to a custom or existing Hindsight Memory Bank; development batch writes use wip + worktree:<id>:<batch> tags and batch-scoped observations until promoted.'
+          : 'Bound to a custom or existing Hindsight Memory Bank using shared-baseline scope:private and project:<projectKey> tags with project-scoped observations.'
+        : iso.kind === 'dev'
+          ? 'Default auto-created L1+L2 Hindsight Memory Bank; development batch writes use wip + worktree:<id>:<batch> tags and batch-scoped observations until promoted.'
+          : 'Default auto-created L1+L2 Hindsight Memory Bank using shared-baseline scope:private and project:<projectKey> tags with project-scoped observations.'
     },
     {
       id: 'l3-project-kb',

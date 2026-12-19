@@ -174,6 +174,7 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
         'experience.getMode',
         'experience.decide',
         'experience.promote',
+        'experience.discard',
         ...OLD_TOOL_NAMES
       ].sort()
     )
@@ -459,8 +460,7 @@ describe('S08 host contract v4: stable config, MCP status/redaction, runtime whi
         `provider:${DEFAULT_EXPERIENCE_PROVIDER_ID}`,
         `bot:${TARGET_BOT}`,
         `bank:${customBank}`,
-        `project:${PROJECT}`,
-        `worktree:${WORKTREE}`,
+        `worktree:${WORKTREE}:R9`,
         'run:R9',
         'dispatch:D9'
       ])

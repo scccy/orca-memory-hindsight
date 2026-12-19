@@ -33,6 +33,8 @@ export type MockHostV1Context = {
   worktreeId?: string
   runId?: string
   dispatchId?: string
+  isMainWorktree?: boolean
+  branch?: string
   sessionId: string
   lineageRootId: string
   sessionRole: MockHostSessionRole
@@ -55,6 +57,8 @@ export type MockHostTrustedContextInput = {
   worktreeId?: string | null
   runId?: string | null
   dispatchId?: string | null
+  isMainWorktree?: boolean | null
+  branch?: string | null
   sessionId?: string
   lineageRootId?: string
   sessionRole?: MockHostSessionRole
@@ -125,6 +129,20 @@ export function createMockHostTrustedContext(
   const worktreeId = optionalOverride(overrides, 'worktreeId', 'W1')
   const runId = optionalOverride(overrides, 'runId', 'R1')
   const dispatchId = optionalOverride(overrides, 'dispatchId', 'D1')
+  const isMainWorktree =
+    Object.prototype.hasOwnProperty.call(overrides, 'isMainWorktree')
+      ? overrides.isMainWorktree === null
+        ? undefined
+        : (overrides.isMainWorktree ?? undefined)
+      : undefined
+  const branch =
+    Object.prototype.hasOwnProperty.call(overrides, 'branch')
+      ? overrides.branch === null
+        ? undefined
+        : typeof overrides.branch === 'string'
+          ? overrides.branch
+          : undefined
+      : undefined
   const sessionId =
     overrides.sessionId ??
     (caller?.kind === 'user'
@@ -144,6 +162,8 @@ export function createMockHostTrustedContext(
     ...(worktreeId !== undefined ? { worktreeId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     ...(dispatchId !== undefined ? { dispatchId } : {}),
+    ...(isMainWorktree !== undefined ? { isMainWorktree } : {}),
+    ...(branch !== undefined ? { branch } : {}),
     sessionId,
     lineageRootId: overrides.lineageRootId ?? sessionId,
     sessionRole,

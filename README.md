@@ -54,8 +54,11 @@ aligned with the fork's memory SPI when updating either side.
 ## Memory architecture
 
 1. **L1+L2 — private/project memory (read-write)**: `Bank: orca::bot::<botId>`
-   Private memories are tagged `scope:private`, project memories `project:<projectKey>`, written with
-   `observation_scopes: "per_tag"` so one `reflect` answers both views without double latency.
+   Ordinary memories follow a shared baseline (`scope:private` + `project:<projectKey>`,
+   `observation_scopes: [["project:<projectKey>"]]`); development batches (worker dispatch or
+   child worktree) are isolated with a per-batch tag (`worktree:<id>:<runId>` or `run:<runId>`)
+   plus `wip` and `observation_scopes: [[batchTag]]`, and are promoted into the project scope on
+   acceptance. The official coding bank template is synced additively on bank setup.
 2. **L3 — project shared knowledge (read-only, native link)**: `Knowledge Bank: kb::proj::<projectKey>`
    Linked natively via `PATCH /v1/default/banks/{bank_id}/config` → `knowledge_banks`, so reflect sees
    authoritative project docs without write contamination.

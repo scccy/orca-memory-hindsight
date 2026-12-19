@@ -284,7 +284,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
       { name: 'recall', access: 'read', scope: 'botPrivate' },
       { name: 'retain', access: 'write', scope: 'botPrivate' }
     ])
-    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(7)
+    expect(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS).toHaveLength(8)
     for (const operation of DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS) {
       expect(operation.name.startsWith('hindsight.')).toBe(false)
     }
@@ -296,6 +296,7 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
         { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
         { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
         { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
+        { name: 'experience.discard', access: 'write', scope: 'botPrivate' },
         { name: 'experience.setMode', access: 'write', scope: 'botPrivate' }
       ])
     )
@@ -524,7 +525,14 @@ describe('S08 active MCP write: real Hindsight tool names and owned pending cand
     expect((patchAfter?.body as Record<string, unknown>).remove_tags).toEqual([
       'wip',
       `run:${RUN}`,
+      `worktree:${WORKTREE}:${RUN}`,
       `worktree:${WORKTREE}`
+    ])
+    expect((patchAfter?.body as Record<string, unknown>).add_tags).toEqual([
+      `project:${PROJECT}`
+    ])
+    expect((patchAfter?.body as Record<string, unknown>).observation_scopes).toEqual([
+      [`project:${PROJECT}`]
     ])
     const promotedTags = findDocument(server, bank, doc1)?.tags ?? []
     expect(promotedTags).not.toContain('wip')

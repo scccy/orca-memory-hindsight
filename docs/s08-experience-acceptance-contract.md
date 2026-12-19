@@ -2,7 +2,7 @@
 
 Status: **draft aligned with host wiring draft v1, the host confirmation on original
 Provider/Bank/scope ownership fixation, the host S08 HTTP MCP contract answers
-(`authorization: Bearer` relay credential, `toolOperations` whitelist, five mirror
+(`authorization: Bearer` relay credential, `toolOperations` whitelist, seven mirror
 headers, user-only mode switch with independent configuration permission, and the
 single-dispatch authorization boundary), and the relay wiring pass.**
 Host field names and transport are **not frozen**. The plugin accepts a configurable
@@ -62,6 +62,8 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
 | Bot name / actor / session | `botName`, `actorId`, `sessionId`, `lineageRootId`, `sessionRole` | `string` | host context fields | Reused from `MemoryScopeContext`; not used to infer the decider. |
 | Project | `projectKey` (plus `projectName?`, `repoRoot?`) | `string` | optional | Never backfilled from the current directory/context. If present, candidates must carry the same fixed project ownership. |
 | Worktree | `worktreeId` | `string` | optional | Fixed at retain time. Never backfilled. A context without a worktree only matches candidates with no worktree ownership. |
+| Worktree role | `isMainWorktree` | `boolean` | optional | Host hint: `false` marks a child worktree (development memory is isolated per batch, see §3.1); `true`/omitted is treated as the main worktree baseline. Never backfilled. |
+| Branch | `branch` | `string` | optional | Host hint used only to derive the child-worktree batch tag when no run id is present. Never backfilled. |
 | Run | `runId` | `string` | yes | Original run. Missing -> `INVALID_HOST_CONTEXT`; host entry -> `invalid_dispatch`. |
 | Dispatch | `dispatchId` | `string` | yes | Original dispatch. Missing -> `INVALID_HOST_CONTEXT`; host entry -> `invalid_dispatch`. |
 | Current effective permissions | `permissions` | `{ botPrivate; botProject; projectShared; sessionScratch }` each `'rw' \| 'ro' \| 'none'` | yes | Re-evaluated from current authorization on every call, including retries. |
@@ -72,7 +74,7 @@ markers. No tokens, real endpoints, real user data or real credentials appear he
 - **Read / list:** requires `botPrivate !== 'none'` or `botProject !== 'none'`. The target
   Bot and a user caller may list; another Bot is rejected with `CALLER_UNAUTHORIZED`; a
   worker with `CALLER_UNAUTHORIZED`.
-- **Decide / promote / switch mode:** requires bank write:
+- **Decide / promote / discard / switch mode:** requires bank write:
   `botPrivate === 'rw' || botProject === 'rw'`. `projectShared: 'ro'` and
   `sessionScratch` never authorize review or promotion.
 - **Private-scope candidate** (`scope:private`, Bot private bank): promotion requires
@@ -173,6 +175,7 @@ request are ignored.
 | `{ "op": "list" }` (alias `"state"`) | target Bot or user with bank read | Returns candidate items for the original dispatch and their per-item decision/promotion state. Same range in both modes. |
 | `{ "op": "decide", "documentId": "...", "decision": "accept" \| "reject" }` | Default mode: only `caller.kind === 'bot' && caller.id === botId`. Human mode: only `caller.kind === 'user'`. Requires bank write. | Persists the per-item decision; rejecting marks `promotion: "not_applicable"`; accepting marks `promotion: "pending"`. Does not promote. |
 | `{ "op": "promote" }` | Same reviewer authorization as `decide` (current mode) | Promotes **only** accepted candidates; idempotent retry via same operation. |
+| `{ "op": "discard", "documentId"?: "..." }` | Same reviewer authorization as `decide` (current mode) | Deletes persisted **rejected** experience documents from Hindsight so their `wip` documents do not linger. With `documentId`, only that rejected item; without it, all rejected items of the dispatch. Per-item partial failure is reported; safe to re-run. |
 | `{ "op": "getMode" }` | target Bot or user with bank read | Returns persisted mode. |
 | `{ "op": "setMode", "mode": "bot" \| "human" }` | Only an authenticated user with bank write **and** the independent trusted `modeSwitch` configuration permission may switch either direction. Bot (including dispatch-main Bot) and Worker always `MODE_SWITCH_UNAUTHORIZED` / `CALLER_UNAUTHORIZED`. | Persists the plugin-owned mode; `MODE_SWITCH_UNAUTHORIZED` when configuration permission or decider is wrong, `PERMISSION_DENIED` without bank write. |
 
@@ -210,8 +213,7 @@ request are ignored.
         "provider:hindsight",
         "bot:bot-main",
         "bank:orca::bot::bot-main",
-        "project:proj-alpha",
-        "worktree:W1",
+        "worktree:W1:R1",
         "run:R1",
         "dispatch:D1",
         "wip"
@@ -239,7 +241,7 @@ request are ignored.
 | `ownership` | object | no | Verified bank/bot/scope/project?/worktree?/run/dispatch |
 | `tags` | `string[]` | no | Document tags reported by Hindsight |
 | `textLength`, `memoryUnitCount` | `number` | yes | Reported by Hindsight document list |
-| `writeStatus` | `'pending' \| 'complete'` | no | `pending` when `text_length <= 0` or `memory_unit_count <= 0`; cannot be promoted |
+| `writeStatus` | `'pending' \| 'complete'` | no | `pending` when `text_length`/`memory_unit_count` is missing or `<= 0`; cannot be promoted until the write is observably complete |
 | `decision` | `'unselected' \| 'accepted' \| 'rejected'` | no | `unselected` is not acceptance and is never promoted |
 | `promotion` | `'not_selected' \| 'not_applicable' \| 'pending' \| 'promoted' \| 'failed'` | no | Per-document promotion state |
 | `promotionError` | `string` | yes | Per-document failure code/message (e.g. `WRITE_INCOMPLETE`, `UNSUPPORTED_SCOPE`, `PERMISSION_DENIED`, `DOCUMENT_NOT_FOUND`, HTTP/transport error) |
@@ -269,8 +271,7 @@ request are ignored.
       "provider:hindsight",
       "bot:bot-main",
       "bank:orca::bot::bot-main",
-      "project:proj-alpha",
-      "worktree:W1",
+      "worktree:W1:R1",
       "run:R1",
       "dispatch:D1",
       "wip"
@@ -299,6 +300,7 @@ Repeating the same decision is idempotent. Changing an already-promoted decision
   "allAcceptedPromoted": false,
   "items": [
     { "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::jia", "decision": "accepted", "promotion": "promoted", "writeStatus": "complete" },
+    { "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::bing", "decision": "accepted", "promotion": "promoted", "warning": "DOCUMENT_NOT_FOUND", "writeStatus": "complete" },
     { "documentId": "experience::hindsight::bot-main::proj-alpha::W1::R1::D1::yi", "decision": "accepted", "promotion": "failed", "promotionError": "PATCH /v1/default/banks/.../documents/... returned 500", "writeStatus": "complete" }
   ]
 }
@@ -312,14 +314,22 @@ Repeating the same decision is idempotent. Changing an already-promoted decision
   ownership and current permissions. If a previous attempt removed the temporary tags but
   failed to persist promotion state, retry validates the persisted original ownership
   against the permanent tags and recovers the item as promoted without another PATCH.
-- A successful promotion removes only `wip`, `run:<runId>` and `worktree:<worktreeId>`
-  (when the context has a worktree) from that document via
-  `PATCH .../documents/{documentId}` with `remove_tags`. It never adds tags, creates
-  memories, modifies project knowledge banks, document links or shared documents, or
-  changes Bank ACLs. A pending retain write (`writeStatus: "pending"`) is never promoted.
-- The plugin recall path filters out memories carrying `wip`, so rejected/unselected
-  items and not-yet-promoted accepted items are not returned; promoted items remain
-  discoverable by topic from a history-less session within the same authorization scope.
+- A successful promotion performs a single `PATCH .../documents/{documentId}`:
+  `remove_tags` removes `wip`, `run:<runId>`, the batch tag `worktree:<worktreeId>:<runId>`
+  and the legacy `worktree:<worktreeId>`; `add_tags` adds `project:<projectKey>` (when
+  known); `observation_scopes` switches the document to `[[project:<projectKey>]]` (or
+  `[['scope:private']]` without a project). It never creates memories, modifies project
+  knowledge banks, document links or shared documents, or changes Bank ACLs. A pending
+  retain write (`writeStatus: "pending"`) is never promoted: promote retries
+  `WRITE_INCOMPLETE` and transient `PATCH 404` (`NOT_READY`) with bounded polling before
+  reporting a per-item failure. An already-`promoted` item whose document is no longer
+  listed stays `promoted` with `warning: "DOCUMENT_NOT_FOUND"` (never flipped to failed). A
+  previously failed accepted item can be retried from a later run using the persisted
+  ownership snapshot.
+- The plugin recall/injection paths and relayed read tools hide every memory carrying
+  `wip` (and apply the isolation read filter of §3.1), so rejected/unselected items and
+  not-yet-promoted accepted items are not returned; promoted items remain discoverable
+  by topic from a history-less session within the same authorization scope.
 
 ### 5.4 Mode (`getMode` / `setMode`)
 
@@ -343,6 +353,7 @@ failures in `promote` (or propagate as transport errors where no item result exi
 | `DECIDER_UNAUTHORIZED` | 403 | Wrong decider for current mode (e.g. Bot in human mode, user in default Bot mode, other Bot) | `caller_not_allowed` |
 | `MODE_SWITCH_UNAUTHORIZED` | 403 | Mode switch denied: Bot/Worker attempted a switch, or the authenticated user lacks the independent trusted `modeSwitch` configuration permission | `caller_not_allowed` |
 | `MODE_MISMATCH` | 409 | Optional trusted `reviewMode` hint disagrees with plugin-persisted mode | — |
+| `NOT_READY` | 409 / 503 | The document is not yet visible in Hindsight (`decide` on a not-yet-complete retain, or `promote` whose tag `PATCH` still returns 404 after bounded retries); wait for the asynchronous retain to land and retry | — |
 | `OWNERSHIP_MISMATCH` | 404 / 409 | Document is not a pending experience of this target provider + bank + bot + scope + project + worktree + run + dispatch (old run, other Provider/dispatch/worktree/project/bank, ordinary note, already promoted, one-sided worktree) | — |
 | `ALREADY_PROMOTED` | 409 | Attempt to change decision after promotion | — |
 | `UNSUPPORTED_SCOPE` | 403 / 422 | Per-item promotion failure: project-scope candidate without a configured project-scope Bank mapping (or mapping mismatch) | — |
@@ -351,7 +362,7 @@ failures in `promote` (or propagate as transport errors where no item result exi
 Host entry v1 result shapes:
 
 ```json
-{ "ok": true, "ctx": { "...": "flat v1 trusted context" }, "tools": ["experience.list", "experience.decide", "experience.promote", "experience.getMode", "experience.setMode"], "dispatchId": "dispatch-d1", "runId": "run-r1", "worktreeId": "wt-w1" }
+{ "ok": true, "ctx": { "...": "flat v1 trusted context" }, "tools": ["experience.list", "experience.decide", "experience.promote", "experience.discard", "experience.getMode", "experience.setMode"], "dispatchId": "dispatch-d1", "runId": "run-r1", "worktreeId": "wt-w1" }
 ```
 
 ```json
@@ -409,7 +420,7 @@ adaptable and are not frozen.
   `{ name: 'memory-hindsight', transport: 'http', url, headers: { authorization: 'Bearer <relay-only>' }, toolOperations: [...] }`.
   The headers include **only** the host-relay credential; `adminToken` and
   `x-orca-bot-key` are never returned to the host/Worker. `toolOperations` is the
-  complete callable whitelist (shape below; **7 default entries**: five `experience.*`
+  complete callable whitelist (shape below; **8 default entries**: six `experience.*`
   plus `recall` (read) and `retain` (write), all scope `botPrivate`). The upstream
   Hindsight server may discover 37 single-bank tools, but discovery is not
   authorization: those 37 tools are not all callable by default; `sync_retain` and
@@ -441,7 +452,7 @@ adaptable and are not frozen.
   `revokeSessionMcpCredential`, binding change, or lifecycle destroy/deactivate
   (`closeExperienceMcpServer`), which invalidates the old URL/credential. `transport` is
   always `'http'` (never `'streamable-http'`). Only one memory server config is returned
-  per effective binding; old tools and the five `experience.*` tools share that entry.
+  per effective binding; old tools and the six `experience.*` tools share that entry.
 - **Response redaction:** normal content is not redacted, but every response body
   (acceptance results, proxied Hindsight results, upstream error objects and plugin error
   frames) is scrubbed by the plugin so it never contains the relay token, admin token,
@@ -464,10 +475,11 @@ adaptable and are not frozen.
 - **Trusted scope headers (parsed only after relay auth):** main header
   `x-orca-memory-scope` is flat host-v1 JSON parsed directly with `JSON.parse`
   (`\uXXXX` JSON Unicode escapes work; `decodeMainHeader: true` is optional fallback).
-  Mirror headers are five separate headers, each decoded with `decodeURIComponent` once
+  Mirror headers are seven separate headers, each decoded with `decodeURIComponent` once
   and compared only against the authoritative main header:
   `x-orca-memory-worktree-id`, `x-orca-memory-run-id`, `x-orca-memory-dispatch-id`,
-  `x-orca-memory-caller-kind`, `x-orca-memory-caller-id`. Conflict or decode error returns
+  `x-orca-memory-caller-kind`, `x-orca-memory-caller-id`,
+  `x-orca-memory-is-main-worktree`, `x-orca-memory-branch`. Conflict or decode error returns
   `INVALID_HOST_CONTEXT` (zero `handleHostCall`/Hindsight calls); missing mirror headers
   are never fabricated; a no-worktree context omits worktree on both sides. `mirrorPolicy`
   is `if-present` (default), `require`, or `ignore`. Missing caller or missing required
@@ -513,7 +525,7 @@ adaptable and are not frozen.
   `get_bank_stats`) and knowledge-bank tools (`/mcp/kb/{bank_id}/` or `/mcp/`) are not
   in the single-bank `/mcp/{bank_id}/` set and are never in the default whitelist.
 
-  **Discovery is not authorization.** The default callable table is the 7 entries above
+  **Discovery is not authorization.** The default callable table is the 8 entries above
   (`experience.*` + `recall` + `retain`), not the 37 discovered tools. A per-bank
   `mcp_enabled_tools` setting on Hindsight may expose fewer tools at runtime; the
   plugin's `tools/list` is the intersection of the effective `toolOperations`, the
@@ -545,7 +557,7 @@ adaptable and are not frozen.
     `bankId` different from the resolved target Bot bank is rejected `PERMISSION_DENIED`
     with zero forwarding. The relay never offers a generic proxy to switch Banks.
 
-  Acceptance routing checks the five `experience.*` names first so an upstream tool can
+  Acceptance routing checks the six `experience.*` names first so an upstream tool can
   never be confused with a plugin acceptance tool. The upstream resolver's discovered
   tool list is merged and filtered by the effective callable whitelist.
   Sources checked:
@@ -567,16 +579,17 @@ names are discovered from the upstream Hindsight MCP server and must also be pre
 | `experience.getMode` | `{name:'experience.getMode', access:'read', scope:'botPrivate'}` | `{}` strict | Read-only: reads persisted plugin mode. | Same read guard as `experience.list`; no Hindsight document mutation. |
 | `experience.decide` | `{name:'experience.decide', access:'write', scope:'botPrivate'}` | `{documentId:string, decision:'accept'\|'reject'}` strict | Write: persists per-document decision in plugin storage (no Hindsight PATCH until promotion). | Worker rejected; bank write permission (`botPrivate` or `botProject` `rw`); reviewer must be dispatch-main Bot in `bot` mode or authenticated user in `human` mode; candidate must pass fresh ownership check (`OWNERSHIP_MISMATCH` otherwise); promoted decisions cannot be changed (`ALREADY_PROMOTED`). |
 | `experience.promote` | `{name:'experience.promote', access:'write', scope:'botPrivate'}` | `{}` strict | Write: for each accepted complete document calls Hindsight PATCH to remove temporary tags; persists per-document promotion result. | Worker rejected; reviewer authorization as above; private-scope candidates require `botPrivate === 'rw'` (not substitutable by `botProject`); project-scope candidates require a trusted mapping plus `botProject === 'rw'`; original ownership and current permissions rechecked per item/retry; pending write blocked (`WRITE_INCOMPLETE`); never writes retain/KB/links/ACL. |
+| `experience.discard` | `{name:'experience.discard', access:'write', scope:'botPrivate'}` | `{documentId?:string}` strict | Write: deletes persisted rejected experience documents from Hindsight (cleans up lingering `wip` documents); per-item partial failure reported, safe to re-run. | Worker rejected; reviewer authorization as above; rejected items only (`INVALID_REQUEST` otherwise); persisted ownership rechecked per item. |
 | `experience.setMode` | `{name:'experience.setMode', access:'write', scope:'botPrivate'}` | `{mode:'bot'\|'human'}` strict | Write: persists plugin-owned review mode. | Worker rejected; **only** an authenticated user (`caller.kind === 'user'`) with bank write permission **and** independent trusted `modeSwitch` configuration permission (`allowedUserIds`/`allowAllUsers`, disabled by default); Bot (including dispatch-main Bot) and Worker always rejected; not satisfied by `user + botPrivate=rw` alone. |
 | `recall` | `{name:'recall', access:'read', scope:'botPrivate'}` | Upstream Hindsight `recall` schema (`query` required, optional `max_tokens`, `budget`, `types`, `tags`, `tags_match`, ...) | Read: upstream Hindsight recall; no plugin-side state mutation. | Must be in `toolOperations`; scope header + credential binding valid; other Bot rejected `CALLER_UNAUTHORIZED`; authenticated user denied generic upstream tools by default (`CALLER_UNAUTHORIZED` unless `allowUserUpstreamProxyTools:true`); Worker/dispatch-main Bot allowed with bank read permission (`botPrivate !== 'none'` or `botProject !== 'none'`); legacy caller-less/no-dispatch compatibility scope may use it for ordinary recall. Forwarded with plugin-internal upstream headers only; relay token never forwarded. |
 | `retain` | `{name:'retain', access:'write', scope:'botPrivate'}` | Upstream Hindsight `retain` schema (`content` required, optional `context`, `timestamp`, `tags`, `metadata`, `document_id`, `strategy`, `update_mode`) — passed through with trusted ownership injection when dispatch scope is present (§6.1 retain wiring) | Write: upstream Hindsight retain; creates/updates an experience document in the current Bot bank. | Must be in `toolOperations`; same caller rules as `recall`; requires bank write permission (`botPrivate === 'rw'` or `botProject === 'rw'`); user callers denied by default; legacy caller-less/no-dispatch scope is passed through unmodified (no ownership injection); trusted dispatch scope injects original ownership tags/document ID/metadata, preserves content/context/timestamp/strategy/update_mode and non-ownership tags/metadata, strips caller-supplied ownership-namespace tags/metadata, and forwards upstream with plugin-internal headers only. Dispatch/run present requires trusted caller + adapter-valid context (`INVALID_HOST_CONTEXT` on partial/missing); other dispatch/run or credential binding mismatch rejected with zero forwarding. |
 | `sync_retain` | `{name:'sync_retain', access:'write', scope:'botPrivate'}` — **not in default config**; appended after `retain` only when trusted `allowSyncRetain: true` (worker `relayAllowSyncRetain`) and upstream exposes it | Upstream Hindsight `sync_retain` schema (`content` required, optional `context`, `timestamp`, `tags`, `metadata`, `document_id`, `strategy`) — same trusted ownership injection as `retain` | Write: synchronous Hindsight retain variant. | Default absent from config/list and direct call `UNSUPPORTED_OPERATION` with zero forwarding; with trusted opt-in, same caller/whitelist/bank-write guards and trusted ownership injection as `retain`; no `update_mode` parameter is added. |
 | other 34 discovered Hindsight single-bank tools | `{name, access:'read'\|'write', scope:'botPrivate'}` from the 37-tool discovered catalog — **not default callable** | Upstream Hindsight tool schema; forwarded unchanged (except trusted ownership injection for `retain`/`sync_retain`) | Read/write per the `_READ_ONLY_TOOLS` split: 17 read tools, 20 write tools including destructive/management tools. | Discovery is not authorization: absent from config/list and direct call `UNSUPPORTED_OPERATION` with zero forwarding by default. Only explicit trusted `toolOperations` entries open them; management/destructive tools additionally require trusted `allowManagementTools: true` (worker `relayAllowManagementTools`) and category check; `botPrivate=rw` alone never opens them. Same caller/credential/permission guards according to `access`; cross-Bank `bank_id`/`bankId` rejected `PERMISSION_DENIED`; no ownership injection for non-retain tools; no generic proxy for unlisted/unknown tools; no Bank switching; legacy caller-less/no-dispatch compatibility continues for ordinary explicitly-enabled old-tool pass-through. |
 
-Explicit whitelists: default 7 operations above (`experience.*` in order `list`,
-`getMode`, `decide`, `promote`, `setMode`, then `recall` (read) and `retain` (write));
+Explicit whitelists: default 8 operations above (`experience.*` in order `list`,
+`getMode`, `decide`, `promote`, `discard`, `setMode`, then `recall` (read) and `retain` (write));
 when trusted `allowSyncRetain: true` is configured and upstream exposes it, the default
-becomes 8 entries by appending `sync_retain` (write) after `retain`. An explicitly
+becomes 9 entries by appending `sync_retain` (write) after `retain`. An explicitly
 configured subset is filtered to known catalog/acceptance names, forced to
 `scope: 'botPrivate'`, gated for `sync_retain`/management tools, de-duplicated, and
 enforced on both listing and calls; `[]` allows no tools. Missing `toolOperations` in a
@@ -589,7 +602,7 @@ asynchronous in the real service (it returns accepted/operation_id; `sync_retain
 returns completed/memory_ids); the plugin preserves those semantics and relies on the
 existing pending-write status check (document listing `text_length`/`memory_unit_count`)
 so an unfinished retain can never be promoted.
-- **Tools (`tools/list`) filtered by effective scope and `tools/call` recheck:** five
+  - **Tools (`tools/list`) filtered by effective scope and `tools/call` recheck:** six
   provisional acceptance tools mapped to `handleHostCall`:
 
   | MCP tool | Arguments (strict whitelist) | Plugin request |
@@ -597,6 +610,7 @@ so an unfinished retain can never be promoted.
   | `experience.list` | `{}` | `{ "op": "list" }` |
   | `experience.decide` | `{ "documentId": string, "decision": "accept" \| "reject" }` | `{ "op": "decide", documentId, decision }` |
   | `experience.promote` | `{}` | `{ "op": "promote" }` |
+  | `experience.discard` | `{ "documentId"?: string }` | `{ "op": "discard", documentId? }` |
   | `experience.getMode` | `{}` | `{ "op": "getMode" }` |
   | `experience.setMode` | `{ "mode": "bot" \| "human" }` | `{ "op": "setMode", mode }` |
 
@@ -622,7 +636,7 @@ so an unfinished retain can never be promoted.
   `DECIDER_UNAUTHORIZED` and zero Hindsight requests/state change. Binding mismatches
   are `INVALID_HOST_CONTEXT`.
 - **Single entry merged routing / original Hindsight tool pass-through:** relay mode
-  keeps old tools alongside the five acceptance tools in the same entry. With an upstream
+  keeps old tools alongside the six acceptance tools in the same entry. With an upstream
   resolver (default: original endpoint/adminToken/botKey, resolving the bank from the
   trusted scope `botId`), `tools/list` merges upstream tools (filtered by
   `toolOperations`); `tools/call` for non-acceptance tools forwards to
@@ -672,7 +686,10 @@ so an unfinished retain can never be promoted.
     `runId`, `dispatchId`) with trusted values (`source:'orca'`, resolved bank, etc.);
   - sets `document_id = experienceDocumentId(ownership, originalDocumentId ?? randomUUID())`
     (same format as `afterTurn`, prefixed with the original `document_id` suffix when
-    supplied) so the document is an original-dispatch pending candidate;
+    supplied) so the document is an original-dispatch pending candidate; a caller-supplied
+    `document_id` reused within the same dispatch is suffixed with a unique `::<uuid>` so
+    two distinct experiences can never be packed into one document;
+  - sets `observation_scopes` to the isolation scope of the trusted context (§3.1);
   - does not alter `retain`/`sync_retain` tool name or upstream semantics; upstream
     receives only plugin-internal headers (relay credential and untrusted headers are
     never forwarded).
@@ -708,9 +725,14 @@ so an unfinished retain can never be promoted.
   `add_tags` (verified against Hindsight `v1.3.2` reference test:
   `https://raw.githubusercontent.com/hindsightai/hindsight/v1.3.2/hindsight-api-slim/tests/test_document_tags_partial_patch.py`).
   If an older server rejects this call, promotion fails per document and is retryable.
-- The `wip` recall filter is implemented in the plugin recall path; direct Hindsight
-  reflect/MCP queries are outside this plugin boundary and need host-side alignment if
-  they must also suppress WIP items.
+- The `wip` filter is implemented in the plugin recall/injection paths and on relayed
+  read tool results, and via `tag_groups` `not wip` clauses where the server supports
+  them. Direct queries outside the plugin boundary need host-side alignment if they must
+  also suppress WIP items.
+- On `ensureMemoryBank` the plugin additively syncs the official coding bank template
+  (§3.2) via `POST /v1/default/banks/{bank_id}/import` (fallback `PATCH .../config`).
+  Ordinary memories are tagged and scoped per §3.1 (shared baseline + per-batch
+  development scopes).
 
 ## 8. Executable host-alignment / integration steps
 
@@ -737,8 +759,8 @@ so an unfinished retain can never be promoted.
    `getSessionMcpConfig` once per instance/binding, authenticates the Worker itself,
    forwards only granted operation(s) for the single dispatch, then injects the
    host-only relay credential and authoritative `x-orca-memory-scope` header plus the
-   five mirror headers (`x-orca-memory-worktree-id/run-id/dispatch-id/caller-kind/
-   caller-id`, URI-encoded, omitted when absent). The Worker must never receive the relay
+   seven mirror headers (`x-orca-memory-worktree-id/run-id/dispatch-id/caller-kind/
+   caller-id/is-main-worktree/branch`, URI-encoded, omitted when absent). The Worker must never receive the relay
    credential; rotate via `rotateSessionMcpCredential` and revoke via
    `revokeSessionMcpCredential` on binding/session end or change; `deactivate` closes the
    entry. Client uses standard MCP `initialize` -> `tools/list` -> `tools/call`; only
@@ -775,8 +797,8 @@ so an unfinished retain can never be promoted.
    `notifications/initialized` 202 empty body, proxy/error response secret redaction,
   explicit/subset `toolOperations` runtime whitelist, native migration legacy write vs
   dispatch `afterTurn` + `auth.botConfig` ownership, and handler/deactivate lifecycle.
-   Callable-policy coverage: discovered 37-tool upstream catalog vs default 7-entry
-   callable table (five `experience.*` + `recall` + `retain`), upstream exposing only
+   Callable-policy coverage: discovered 37-tool upstream catalog vs default 8-entry
+   callable table (six `experience.*` + `recall` + `retain`), upstream exposing only
    unprefixed `recall`/`retain` discovery/call/response, `sync_retain` opt-in via trusted
    `allowSyncRetain` with same ownership injection, management/destructive tools invisible
    from config/list and direct calls rejected `UNSUPPORTED_OPERATION` with zero
@@ -812,7 +834,7 @@ write blocking promotion, same worktree run isolation, history-less topic recall
 accepted items, project knowledge bank/link snapshot unchanged; **host contract v2**
 (5 tests in `src/s08-host-contract.test.ts`): `getSessionMcpConfig` returns
 `authorization: Bearer <32+ char high-entropy token>` (never admin/bot keys) plus the
-7-entry default callable `toolOperations` whitelist (5 experience tools + unprefixed
+8-entry default callable `toolOperations` whitelist (6 experience tools + unprefixed
 `recall` read + `retain` write; the discovered 37-tool single-bank catalog is 17 read/20
 write but is not default callable) preserved by the schema (explicit `[]` and invalid
 access behavior), same URL/credential on repeated config, 401/403 relay auth rejection,
@@ -839,7 +861,7 @@ project KB unchanged, Provider/Bank no-drift, upstream proxy permission rejectio
 Worker legal proxy read/write, worker wiring providerId/relay headers/deactivate close.
 **Host contract v4 follow-up** (3 tests in `src/s08-v4-contract.test.ts`): same-binding
 repeated `getSessionMcpConfig` stability (identical URL, `authorization: Bearer` relay
-credential and ordered complete 7-entry `toolOperations` table before/after calls),
+credential and ordered complete 8-entry `toolOperations` table before/after calls),
 `transport: 'http'`, explicit rotation changes credential while reusing the URL and
 table, explicit `[]` and subset `toolOperations` runtime enforcement on listing and calls
 with zero side effects; `initialize` HTTP 200 and `notifications/initialized` HTTP 202
@@ -852,7 +874,7 @@ is not a candidate, while `provider.afterTurn` with trusted dispatch context and
 does not auto-write). **Active MCP write** (4 tests in `src/s08-mcp-active-write.test.ts`):
 real unprefixed tool names verifying the 37-tool discovered read/write catalog (17
 read/20 write) against the default 2-tool upstream callable set (`recall`/`retain`) and
-7-entry combined callable table (five `experience.*` + `recall`/`retain`, no
+8-entry combined callable table (six `experience.*` + `recall`/`retain`, no
 `sync_retain` or management tools, no prefixed legacy names remain); relayed real `retain`
 (and opt-in `sync_retain`) with trusted D1 scope inject original-dispatch ownership tags, `experience::`
 document ID and ownership metadata (preserving content/context/timestamp/strategy/
@@ -868,7 +890,7 @@ provisional prefixed names `UNSUPPORTED_OPERATION`, missing-caller dispatch and 
 Bot `CALLER_UNAUTHORIZED`, altered run/dispatch/Bot scope `INVALID_HOST_CONTEXT`, direct
 unauthenticated HTTP `401`/`403`, zero `handleHostCall`); partial promotion failure +
 idempotent retry on active-written candidates. **Callable-policy correction** (5 tests in
-`src/s08-callable-policy.test.ts`): default table is 7 (five `experience.*` + `recall`
+`src/s08-callable-policy.test.ts`): default table is 8 (six `experience.*` + `recall`
 read + `retain` write) while upstream discovery still exposes 37 unprefixed tools;
 mock upstream exposing only unprefixed `recall`/`retain` supports discovery/tools-call
 with real README schema and correct frames; management/destructive tools (including
@@ -916,11 +938,11 @@ installation/enabling/host restart; and cross-service end-to-end operation.
    the deployed Hindsight version exposes the 37 source-confirmed single-bank tools
    (including `update_memory`/`invalidate_memory`, which the v1.3.2 docs page omits but
    `api/mcp.py` registers) with the recorded read/write split; the plugin default
-   callable table is 7 (`experience.*` + `recall` + `retain`), and `sync_retain` /
+   callable table is 8 (`experience.*` + `recall` + `retain`), and `sync_retain` /
    management tools require explicit trusted opt-ins (`relayAllowSyncRetain` /
    `relayAllowManagementTools`), so confirm whether/when the host wants those opt-ins
    enabled and exact plugin-error-to-host mapping.
-4. Confirm whether the single merged relay entry (five acceptance tools + proxied
+4. Confirm whether the single merged relay entry (six acceptance tools + proxied
    upstream tools, `getSessionMcpConfig` relay mode) is the production wiring or the host
    will call legacy Hindsight config (`relayMcpEnabled=false`) for ordinary memory tools;
    host support for a second independent acceptance endpoint is unconfirmed.
@@ -940,7 +962,7 @@ installation/enabling/host restart; and cross-service end-to-end operation.
 
 - **Source:** the `orca-memory-hindsight` repository on `main`;
   the latest commit (on top of `da522a4`) includes the callable-policy correction
-  follow-up (default 7-entry callable table vs 37-tool discovered catalog, trusted
+  follow-up (default 8-entry callable table vs 37-tool discovered catalog, trusted
   `sync_retain`/management opt-in gates, category and cross-Bank guards; see worker
   report for the commit SHA).
 - **Remote Git URL:** `https://github.com/scccy/orca-memory-hindsight.git` — the S08

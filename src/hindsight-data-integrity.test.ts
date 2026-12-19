@@ -105,6 +105,7 @@ describe('Hindsight data integrity', () => {
     const note = await provider.write({ ctx, content: 'late page' })
     const docs = vi.spyOn(provider.client, 'listDocuments')
     docs.mockResolvedValueOnce({ items: [{ id: 'other' }], total: 2 })
+    docs.mockResolvedValueOnce({ items: [{ id: note.id! }], total: 2 })
     await expect(provider.forget({ ctx, queryOrUri: note.id! })).resolves.toEqual({
       ok: true,
       removedCount: 1

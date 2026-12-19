@@ -33,6 +33,9 @@ export type HostTrustedContext = {
   /** Present only when the original retain fixed a project/worktree ownership. */
   projectKey?: string
   worktreeId?: string
+  /** true = main worktree, false = development child worktree. */
+  isMainWorktree?: boolean
+  branch?: string
   runId: string
   dispatchId: string
   /** Current effective permissions resolved by the trusted host. */
@@ -48,6 +51,8 @@ export type HostTrustedContextFieldMap = {
   targetBotId: string
   projectKey: string
   worktreeId: string
+  isMainWorktree: string
+  branch: string
   runId: string
   dispatchId: string
   permissions: string
@@ -61,6 +66,8 @@ export const DRAFT_HOST_CONTEXT_FIELD_NAMES: HostTrustedContextFieldMap = {
   targetBotId: 'botId',
   projectKey: 'projectKey',
   worktreeId: 'worktreeId',
+  isMainWorktree: 'isMainWorktree',
+  branch: 'branch',
   runId: 'runId',
   dispatchId: 'dispatchId',
   permissions: 'permissions',
@@ -72,10 +79,11 @@ export const HOST_V1_FIELD_NAMES: HostTrustedContextFieldMap = DRAFT_HOST_CONTEX
 
 export const HOST_TRUSTED_CONTEXT_ASSUMPTIONS = [
   'Host passes trusted context separately from the request body and HTTP headers.',
-  'Host wiring draft v1 is a flat context: botId, caller{kind,id}, four-scope permissions, optional worktreeId/runId/dispatchId; names remain replaceable through HostTrustedContextFieldMap.',
+  'Host wiring draft v1 is a flat context: botId, caller{kind,id}, four-scope permissions, optional worktreeId/isMainWorktree/branch/runId/dispatchId; names remain replaceable through HostTrustedContextFieldMap.',
   'caller.kind is worker, bot or user; worker callers are rejected by the plugin for every acceptance operation (defense in depth behind the host entry).',
   'Acceptance operations require non-empty caller, botId, runId and dispatchId (and caller id); missing legacy/non-dispatch contexts are rejected without affecting ordinary recall/sync.',
   'projectKey and worktreeId are optional; when absent, candidates must carry no corresponding project/worktree ownership tag. The plugin never backfills them from the current directory or context.',
+  'isMainWorktree and branch are optional host hints used for shared-baseline vs development-batch isolation on ordinary (non-dispatch) sessions; absent isMainWorktree is treated as main/baseline.',
   'reviewMode is not sent by host v1; the plugin-maintained persisted switch is authoritative. If a trusted context carries reviewMode it is only a consistency hint and a mismatch returns MODE_MISMATCH.'
 ] as const
 
@@ -251,6 +259,22 @@ function parseHostTrustedContext(
     value.worktreeId === undefined
       ? undefined
       : parseNonEmptyString(value.worktreeId, ['worktreeId'], issues)
+  let isMainWorktree: boolean | undefined
+  if (value.isMainWorktree !== undefined) {
+    if (typeof value.isMainWorktree === 'boolean') {
+      isMainWorktree = value.isMainWorktree
+    } else {
+      pushIssue(
+        issues,
+        ['isMainWorktree'],
+        `Invalid input: expected boolean, received ${receivedType(value.isMainWorktree)}`
+      )
+    }
+  }
+  const branch =
+    value.branch === undefined
+      ? undefined
+      : parseNonEmptyString(value.branch, ['branch'], issues)
   const runId = parseNonEmptyString(value.runId, ['runId'], issues)
   const dispatchId = parseNonEmptyString(value.dispatchId, ['dispatchId'], issues)
   const permissions = parseMemoryScopePermissions(value.permissions, ['permissions'], issues)
@@ -273,6 +297,8 @@ function parseHostTrustedContext(
     targetBotId,
     ...(projectKey !== undefined ? { projectKey } : {}),
     ...(worktreeId !== undefined ? { worktreeId } : {}),
+    ...(isMainWorktree !== undefined ? { isMainWorktree } : {}),
+    ...(branch !== undefined ? { branch } : {}),
     runId,
     dispatchId,
     permissions,
@@ -360,11 +386,15 @@ export function createHostTrustedContextAdapter(
       const rawReviewMode = readField(input, merged, 'reviewMode')
       const rawProjectKey = readField(input, merged, 'projectKey')
       const rawWorktreeId = readField(input, merged, 'worktreeId')
+      const rawIsMainWorktree = readField(input, merged, 'isMainWorktree')
+      const rawBranch = readField(input, merged, 'branch')
       const candidate: Record<string, unknown> = {
         caller,
         targetBotId: readField(input, merged, 'targetBotId'),
         ...(rawProjectKey === undefined ? {} : { projectKey: rawProjectKey }),
         ...(rawWorktreeId === undefined ? {} : { worktreeId: rawWorktreeId }),
+        ...(rawIsMainWorktree === undefined ? {} : { isMainWorktree: rawIsMainWorktree }),
+        ...(rawBranch === undefined ? {} : { branch: rawBranch }),
         runId: readField(input, merged, 'runId'),
         dispatchId: readField(input, merged, 'dispatchId'),
         permissions: readField(input, merged, 'permissions'),

@@ -13,6 +13,67 @@ type StoredMemory = {
   documentId: string
   tags: string[]
   metadata: Record<string, string>
+  observationScopes?: string[][]
+}
+
+type TagMatchMode = 'any' | 'all' | 'any_strict' | 'all_strict' | 'exact'
+
+function tagsMatch(tags: string[], expected: string[], mode: TagMatchMode): boolean {
+  switch (mode) {
+    case 'all':
+      return expected.every((tag) => tags.includes(tag))
+    case 'any_strict':
+      return tags.length > 0 && tags.some((tag) => expected.includes(tag))
+    case 'all_strict':
+      return tags.length > 0 && expected.every((tag) => tags.includes(tag))
+    case 'exact':
+      return (
+        tags.length === expected.length && expected.every((tag) => tags.includes(tag))
+      )
+    case 'any':
+    default:
+      return tags.length === 0 || tags.some((tag) => expected.includes(tag))
+  }
+}
+
+function tagClauseMatches(tags: string[], clause: Record<string, unknown>): boolean {
+  if (Array.isArray(clause.and)) {
+    return clause.and.every((entry) => isRecordValue(entry) && tagClauseMatches(tags, entry))
+  }
+  if (Array.isArray(clause.or)) {
+    return clause.or.some((entry) => isRecordValue(entry) && tagClauseMatches(tags, entry))
+  }
+  if (isRecordValue(clause.not)) {
+    return !tagClauseMatches(tags, clause.not)
+  }
+  const expected = Array.isArray(clause.tags) ? clause.tags.map(String) : []
+  const mode = typeof clause.match === 'string' ? clause.match : 'any'
+  return tagsMatch(tags, expected, mode as TagMatchMode)
+}
+
+function matchesTagFilter(tags: string[], body: Record<string, unknown> | undefined): boolean {
+  if (!body) {
+    return true
+  }
+  if (Array.isArray(body.tag_groups)) {
+    return body.tag_groups.every(
+      (group) => isRecordValue(group) && tagClauseMatches(tags, group)
+    )
+  }
+  if (Array.isArray(body.tags)) {
+    const expected = body.tags.map(String)
+    if (expected.length === 0) {
+      const mode =
+        typeof body.tags_match === 'string' ? body.tags_match : 'any'
+      if (mode === 'exact') {
+        return tags.length === 0
+      }
+      return true
+    }
+    const mode = typeof body.tags_match === 'string' ? body.tags_match : 'any'
+    return tagsMatch(tags, expected, mode as TagMatchMode)
+  }
+  return true
 }
 
 const MOCK_HINDSIGHT_MCP_TOOLS = [
@@ -63,8 +124,16 @@ export type MockHindsightBehavior = {
   legacyPagesOnly: boolean
   knowledgeBanksEnabled: boolean
   bankConfigApiEnabled: boolean
+  bankImportApiEnabled: boolean
   deferAsyncRetain: boolean
+  /** Omit text_length/memory_unit_count from document listings (simulates a server that has not reported write progress yet). */
+  omitDocumentWriteFields: boolean
   failDocumentTagPatchForDocIds: Set<string>
+  /**
+   * Simulates a document that is not visible yet: the first PATCH for this
+   * document id returns 404 and removes the id from the set.
+   */
+  documentTagPatchNotFoundOnceForDocIds: Set<string>
   /**
    * Optional restricted upstream MCP catalog. Undefined exposes all 37
    * single-bank Hindsight tools; tests can restrict it to e.g. recall/retain.
@@ -84,8 +153,11 @@ export class MockHindsightServer {
     legacyPagesOnly: false,
     knowledgeBanksEnabled: true,
     bankConfigApiEnabled: true,
+    bankImportApiEnabled: true,
     deferAsyncRetain: false,
-    failDocumentTagPatchForDocIds: new Set<string>()
+    omitDocumentWriteFields: false,
+    failDocumentTagPatchForDocIds: new Set<string>(),
+    documentTagPatchNotFoundOnceForDocIds: new Set<string>()
   }
 
   readonly banks = new Map<
@@ -93,6 +165,7 @@ export class MockHindsightServer {
     {
       name?: string
       knowledgeBanks: string[]
+      overrides?: Record<string, unknown>
       memories: StoredMemory[]
       pendingMemories: StoredMemory[]
       pages: { id: string; name: string; description?: string; snippet?: string }[]
@@ -116,7 +189,14 @@ export class MockHindsightServer {
   private ensureBankState(bankId: string) {
     let state = this.banks.get(bankId)
     if (!state) {
-      state = { name: bankId, knowledgeBanks: [], memories: [], pendingMemories: [], pages: [] }
+      state = {
+        name: bankId,
+        knowledgeBanks: [],
+        overrides: {},
+        memories: [],
+        pendingMemories: [],
+        pages: []
+      }
       this.banks.set(bankId, state)
     }
     return state
@@ -283,6 +363,28 @@ export class MockHindsightServer {
       return send(200, { bank_id: bankId, name: state.name })
     }
 
+    if (sub[0] === 'import' && sub.length === 1 && method === 'POST') {
+      if (!this.behavior.bankImportApiEnabled) {
+        return send(404, { detail: 'Not Found' })
+      }
+      const state = this.ensureBankState(bankId)
+      const stateOverrides = (state.overrides ??= {})
+      const manifestBank = isRecordValue(body?.bank) ? body.bank : {}
+      for (const [key, value] of Object.entries(manifestBank)) {
+        if (key === 'knowledge_banks' && Array.isArray(value)) {
+          state.knowledgeBanks = value.map(String)
+          stateOverrides.knowledge_banks = [...state.knowledgeBanks]
+          continue
+        }
+        stateOverrides[key] = value
+      }
+      return send(200, {
+        success: true,
+        bank_id: bankId,
+        version: typeof body?.version === 'string' ? body.version : '1'
+      })
+    }
+
     const bank = this.banks.get(bankId)
     if (!bank) {
       return send(404, { detail: `Bank '${bankId}' not found` })
@@ -290,10 +392,15 @@ export class MockHindsightServer {
 
     if (sub[0] === 'config') {
       if (method === 'GET') {
+        const bankOverrides = bank.overrides ?? {}
+        const overrides: Record<string, unknown> = {
+          ...bankOverrides,
+          knowledge_banks: bank.knowledgeBanks
+        }
         return send(200, {
           bank_id: bankId,
-          config: { knowledge_banks: bank.knowledgeBanks },
-          overrides: { knowledge_banks: bank.knowledgeBanks }
+          config: { ...overrides },
+          overrides
         })
       }
       if (method === 'PATCH') {
@@ -301,13 +408,23 @@ export class MockHindsightServer {
           return send(404, { detail: 'Not Found' })
         }
         const updates = isRecordValue(body?.updates) ? body.updates : {}
-        if (Array.isArray(updates.knowledge_banks)) {
-          bank.knowledgeBanks = updates.knowledge_banks.map(String)
+        const bankOverrides = (bank.overrides ??= {})
+        for (const [key, value] of Object.entries(updates)) {
+          if (key === 'knowledge_banks' && Array.isArray(value)) {
+            bank.knowledgeBanks = value.map(String)
+            bankOverrides.knowledge_banks = [...bank.knowledgeBanks]
+            continue
+          }
+          bankOverrides[key] = value
+        }
+        const overrides: Record<string, unknown> = {
+          ...bankOverrides,
+          knowledge_banks: bank.knowledgeBanks
         }
         return send(200, {
           bank_id: bankId,
-          config: { knowledge_banks: bank.knowledgeBanks },
-          overrides: { knowledge_banks: bank.knowledgeBanks }
+          config: { ...overrides },
+          overrides
         })
       }
     }
@@ -336,7 +453,14 @@ export class MockHindsightServer {
             context: typeof item.context === 'string' ? item.context : undefined,
             documentId: docId,
             tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
-            metadata
+            metadata,
+            ...(Array.isArray(item.observation_scopes)
+              ? {
+                  observationScopes: item.observation_scopes
+                    .filter(Array.isArray)
+                    .map((group) => group.map(String))
+                }
+              : {})
           }
           if (defer) {
             bank.pendingMemories.push(memory)
@@ -363,14 +487,11 @@ export class MockHindsightServer {
       if (this.behavior.recallStatus !== 200) {
         return send(this.behavior.recallStatus, { detail: 'recall error' })
       }
-      const reqTags = Array.isArray(body?.tags) ? body.tags.map(String) : []
       const q = String(body?.query ?? '').toLowerCase()
-      const matched = bank.memories.filter((m) => {
-        const tagOk = reqTags.length === 0 || m.tags.some((t) => reqTags.includes(t))
-        const textOk = !q || m.content.toLowerCase().includes(q)
-        return tagOk && textOk
-      })
-      const results = (matched.length > 0 ? matched : bank.memories).map((m) => ({
+      const isolated = bank.memories.filter((m) => matchesTagFilter(m.tags, body))
+      const matched = isolated.filter((m) => !q || m.content.toLowerCase().includes(q))
+      const visible = matched.length > 0 ? matched : isolated
+      const results = visible.map((m) => ({
         id: m.id,
         text: m.content,
         type: 'experience',
@@ -388,14 +509,21 @@ export class MockHindsightServer {
       if (this.behavior.reflectStatus !== 200) {
         return send(this.behavior.reflectStatus, { detail: 'reflect failed' })
       }
-      const memLines = bank.memories.map((m) => m.content)
+      const filteredMemories = bank.memories.filter((m) => matchesTagFilter(m.tags, body))
+      const memLines = filteredMemories.map((m) => m.content)
       const kbLines = bank.knowledgeBanks.flatMap((kbId) =>
         (this.knowledgeBanks.get(kbId) ?? []).map((d) => `[KB:${kbId}] ${d.text}`)
       )
       const combined = [...memLines, ...kbLines]
       return send(200, {
         text: combined.length > 0 ? combined.join('\n') : '',
-        based_on: { memories: bank.memories.map((m) => ({ id: m.id, text: m.content })) }
+        based_on: {
+          memories: filteredMemories.map((m) => ({
+            id: m.id,
+            text: m.content,
+            tags: m.tags
+          }))
+        }
       })
     }
 
@@ -408,19 +536,33 @@ export class MockHindsightServer {
         for (const m of bank.memories) {
           seen.set(m.documentId, { memory: m, pending: false })
         }
-        const items = [...seen.values()].map(({ memory, pending }) => ({
-          id: memory.documentId,
-          bank_id: bankId,
-          tags: memory.tags,
-          text_length: pending ? 0 : memory.content.length,
-          memory_unit_count: pending ? 0 : 1
-        }))
-        return send(200, { items, total: items.length, limit: 50, offset: 0 })
+        const q = (url.searchParams.get('q') ?? '').toLowerCase()
+        const limit = Number(url.searchParams.get('limit') ?? '0') || undefined
+        const offset = Number(url.searchParams.get('offset') ?? '0') || 0
+        const allItems = [...seen.values()]
+          .filter(({ memory }) => !q || memory.documentId.toLowerCase().includes(q))
+          .map(({ memory, pending }) => ({
+            id: memory.documentId,
+            bank_id: bankId,
+            tags: memory.tags,
+            ...(this.behavior.omitDocumentWriteFields
+              ? {}
+              : {
+                  text_length: pending ? 0 : memory.content.length,
+                  memory_unit_count: pending ? 0 : 1
+                })
+          }))
+        const items = allItems.slice(offset, limit ? offset + limit : undefined)
+        return send(200, { items, total: allItems.length, limit: limit ?? 50, offset })
       }
       if (method === 'PATCH' && sub.length >= 2) {
         const docId = sub.slice(1).join('/')
         if (this.behavior.failDocumentTagPatchForDocIds.has(docId)) {
           return send(500, { detail: 'document patch failed' })
+        }
+        if (this.behavior.documentTagPatchNotFoundOnceForDocIds.has(docId)) {
+          this.behavior.documentTagPatchNotFoundOnceForDocIds.delete(docId)
+          return send(404, { detail: `Document '${docId}' not found` })
         }
         const targetMemories = bank.memories.filter((m) => m.documentId === docId)
         const targetPending = bank.pendingMemories.filter((m) => m.documentId === docId)
@@ -453,8 +595,20 @@ export class MockHindsightServer {
         }
         for (const m of [...targetMemories, ...targetPending]) {
           m.tags = [...nextTags]
+          if (Array.isArray(body?.observation_scopes)) {
+            m.observationScopes = (body!.observation_scopes as unknown[])
+              .filter(Array.isArray)
+              .map((group) => group.map(String))
+          }
         }
-        return send(200, { success: true, document_id: docId, tags: nextTags })
+        return send(200, {
+          success: true,
+          document_id: docId,
+          tags: nextTags,
+          ...(Array.isArray(body?.observation_scopes)
+            ? { observation_scopes: body!.observation_scopes }
+            : {})
+        })
       }
       if (method === 'DELETE' && sub.length >= 2) {
         const docId = sub.slice(1).join('/')

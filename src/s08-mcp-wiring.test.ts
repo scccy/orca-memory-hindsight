@@ -255,7 +255,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     await server.stop()
   })
 
-  it('S08-MCP initialize and tools/list: relay-authenticated MCP entry exposes the five acceptance tools, host-only config, and old Hindsight tool pass-through', async () => {
+  it('S08-MCP initialize and tools/list: relay-authenticated MCP entry exposes the six acceptance tools, host-only config, and old Hindsight tool pass-through', async () => {
     const scope = trusted()
     const relay = await attachRelay(scope)
 
@@ -269,7 +269,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(relayHeaderValue).toMatch(/^Bearer [A-Za-z0-9_-]{32,}$/)
     expect(relayHeaderValue).not.toContain(ADMIN_TOKEN)
     expect(relay.config.headers?.['x-orca-bot-key']).toBeUndefined()
-    expect(relay.config.toolOperations).toHaveLength(7)
+    expect(relay.config.toolOperations).toHaveLength(8)
 
     const init = await relay.initialize()
     expect(init.status).toBe(200)
@@ -300,6 +300,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
         'experience.list',
         'experience.decide',
         'experience.promote',
+        'experience.discard',
         'experience.getMode',
         ...OLD_TOOL_NAMES
       ].sort()
@@ -826,8 +827,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
         `provider:${DEFAULT_EXPERIENCE_PROVIDER_ID}`,
         `bot:${TARGET_BOT}`,
         `bank:${bankFor(TARGET_BOT)}`,
-        `project:${PROJECT}`,
-        `worktree:${WORKTREE}`,
+        `worktree:${WORKTREE}:${RUN}`,
         `run:${RUN}`,
         `dispatch:${DISPATCH}`
       ])
@@ -863,8 +863,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
         `provider:${DEFAULT_EXPERIENCE_PROVIDER_ID}`,
         `bot:${TARGET_BOT}`,
         `bank:${bankFor(TARGET_BOT)}`,
-        `project:${PROJECT}`,
-        `worktree:${WORKTREE}`,
+        `worktree:${WORKTREE}:${RUN}`,
         `run:${RUN}`,
         `dispatch:${DISPATCH}`
       ])
@@ -1003,7 +1002,14 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
     expect(retry.allAcceptedPromoted).toBe(true)
     expect(patchRequests(server).length).toBe(patchesBeforeRetry + 1)
     expect(patchRequests(server)[patchesBeforeRetry].body).toEqual({
-      remove_tags: ['wip', `run:${RUN}`, `worktree:${WORKTREE}`]
+      remove_tags: [
+        'wip',
+        `run:${RUN}`,
+        `worktree:${WORKTREE}:${RUN}`,
+        `worktree:${WORKTREE}`
+      ],
+      add_tags: [`project:${PROJECT}`],
+      observation_scopes: [[`project:${PROJECT}`]]
     })
     expect(tagsOfDocument(server, bankFor(TARGET_BOT), yi)).not.toContain('wip')
     expect(tagsOfDocument(server, bankFor(TARGET_BOT), yi)).toEqual(
@@ -1103,7 +1109,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
       errorPayload(
         await relayReassigned.callTool('experience.decide', { documentId: docId, decision: 'accept' })
       ).code
-    ).toBe('OWNERSHIP_MISMATCH')
+    ).toBe('NOT_READY')
     expect(okPayload(await relayReassigned.callTool('experience.promote', {})).items).toEqual([])
     expect(patchRequests(server).length).toBe(patchesBefore)
     expect(tagsOfDocument(server, bankFor(TARGET_BOT), docId)).toContain('wip')
@@ -1177,6 +1183,7 @@ describe('S08 HTTP MCP relay wiring and real retain ownership', () => {
           'experience.list',
           'experience.decide',
           'experience.promote',
+          'experience.discard',
           'experience.getMode',
           ...OLD_TOOL_NAMES
         ].sort()

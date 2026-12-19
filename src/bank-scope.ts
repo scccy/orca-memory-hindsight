@@ -109,9 +109,19 @@ export async function provisionBotBankKey(params: {
     params.input.existingBotConfig ?? params.fallbackBotConfig
   const bankId = resolveEffectiveBankId(params.input.botId, existingConfig)
   if (params.client.endpoint) {
-    await params.client
-      .ensureMemoryBank(bankId, `Orca Bot ${params.input.botName || params.input.botId}`)
-      .catch(() => undefined)
+    try {
+      await params.client.ensureMemoryBank(
+        bankId,
+        `Orca Bot ${params.input.botName || params.input.botId}`,
+        { extractionMode: params.input.adminConfig?.extractionMode }
+      )
+    } catch (error) {
+      console.warn(
+        `[hindsight] failed to ensure memory bank ${bankId} while provisioning bot key: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+    }
   }
   const linkedKBIds = await params.sharedKnowledge
     .listBotLinkedKBIds(params.input.botId, {

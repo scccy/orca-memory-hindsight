@@ -221,7 +221,7 @@ describe('orca-memory-hindsight plugin', () => {
       id: 'm-1',
       content: 'Use Vitest maxWorkers=2 locally',
       documentId: 'note-1',
-      tags: ['scope:private'],
+      tags: ['scope:private', 'project:orca-app'],
       metadata: {}
     })
 
@@ -485,7 +485,8 @@ describe('orca-memory-hindsight plugin', () => {
       items: [
         {
           content: 'Legacy deployment rule: freeze releases every Wednesday night.',
-          document_id: 'legacy-doc-1'
+          document_id: 'legacy-doc-1',
+          tags: ['scope:private', 'project:orca']
         }
       ]
     })

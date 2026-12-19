@@ -8,10 +8,10 @@ import {
 import { BotToolRelayScopeGuard } from './bot-key-relay.js'
 import {
   DEFAULT_EXPERIENCE_PROVIDER_ID,
-  EXPERIENCE_WIP_TAG,
   HindsightExperienceAcceptance,
   type ExperienceModeSwitchPolicy
 } from './experience-acceptance.js'
+import { syncCodingBankTemplateBestEffort } from './coding-bank-template.js'
 import {
   ExperienceMcpHttpServer,
   type ExperienceMcpRelayOptions,
@@ -64,9 +64,17 @@ import {
   unpackStatusInput,
   type ClientAuthInput
 } from './provider-config-auth.js'
-import { buildHindsightScopes, resolveScopeTags } from './session-staging.js'
+import { buildHindsightScopes } from './session-staging.js'
 import { HindsightSharedKnowledge, resolveEffectiveBankId } from './shared-knowledge.js'
 import { runBeforeTurnFallbackChain } from './turn-injection.js'
+import {
+  buildReadFilter,
+  filterVisibleByTags,
+  isTagGroupsUnsupportedError,
+  readFilterFallbackPayload,
+  readFilterPayload,
+  type MemoryReadFilter
+} from './memory-isolation.js'
 
 export { HINDSIGHT_CAPABILITIES, HINDSIGHT_PROVIDER_DESCRIPTOR }
 
@@ -82,6 +90,8 @@ export type HindsightProviderOptions = {
   providerId?: string
   relayMcp?: boolean | ExperienceMcpRelayOptions
   modeSwitch?: ExperienceModeSwitchPolicy
+  /** Bounded retry/backoff for promote when a retain is not visible yet. */
+  promotionRetry?: { attempts?: number; delayMs?: number }
 }
 
 export class HindsightMemoryProvider implements MemoryProvider {
@@ -150,6 +160,7 @@ export class HindsightMemoryProvider implements MemoryProvider {
         ? { resolveProjectScopeBankId: options.resolveProjectScopeBankId }
         : {}),
       ...(options.modeSwitch !== undefined ? { modeSwitch: options.modeSwitch } : {}),
+      ...(options.promotionRetry !== undefined ? { promotionRetry: options.promotionRetry } : {}),
       storage: acceptanceStorage
     })
     if (this.relayMcpOptions) {
@@ -220,6 +231,10 @@ export class HindsightMemoryProvider implements MemoryProvider {
     return resolveEffectiveBankId(botId, this.effectiveBotConfig(auth))
   }
 
+  private extractionModeFor(auth?: { adminConfig?: MemoryProviderConfigRecord }): unknown {
+    return auth?.adminConfig?.extractionMode ?? this.defaultAdminConfig.extractionMode
+  }
+
   private assertScopeAccess(
     bankId: string,
     action: 'read' | 'write',
@@ -287,11 +302,13 @@ export class HindsightMemoryProvider implements MemoryProvider {
     const timeoutMs =
       input.timeoutMs ??
       parseTimeoutMs(input.auth?.adminConfig?.reflectTimeoutMs, this.defaultReflectTimeoutMs)
+    const client = this.clientForCall(input.auth, botKey)
+    await syncCodingBankTemplateBestEffort(client, bankId, this.extractionModeFor(input.auth))
 
     const outcome = await runBeforeTurnFallbackChain({
-      client: this.clientForCall(input.auth, botKey),
+      client,
       bankId,
-      tags: resolveScopeTags(input.ctx),
+      filter: buildReadFilter(input.ctx),
       userText: input.userText,
       mode,
       timeoutMs,
@@ -304,7 +321,9 @@ export class HindsightMemoryProvider implements MemoryProvider {
   async afterTurn(input: HindsightAfterTurnInput): Promise<void> {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
-    await this.outbox.stageAndFlush(this.clientForCall(input.auth, botKey), bankId, input)
+    await this.outbox.stageAndFlush(this.clientForCall(input.auth, botKey), bankId, input, {
+      extractionMode: this.extractionModeFor(input.auth)
+    })
   }
 
   async flushOutbox(input: {
@@ -313,7 +332,12 @@ export class HindsightMemoryProvider implements MemoryProvider {
   }): Promise<void> {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
-    await this.outbox.flushPending(this.clientForCall(input.auth, botKey), bankId, input.ctx.botId)
+    await this.outbox.flushPending(
+      this.clientForCall(input.auth, botKey),
+      bankId,
+      input.ctx.botId,
+      this.extractionModeFor(input.auth)
+    )
   }
 
   async recall(
@@ -326,20 +350,34 @@ export class HindsightMemoryProvider implements MemoryProvider {
   ): Promise<MemoryRecallResult> {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'read', input.auth, input.ctx.botId)
-    const res = await this.clientForCall(input.auth, botKey).recall(
-      bankId,
-      {
-        query: input.query,
-        max_tokens: 2048,
-        tags: input.tags ?? resolveScopeTags(input.ctx),
-        tags_match: 'any',
-        ...(input.types ? { types: input.types } : {})
-      },
-      { timeoutMs: input.timeoutMs }
-    )
-    const visibleResults = (res.results ?? []).filter(
-      (item) => !(item.tags ?? []).includes(EXPERIENCE_WIP_TAG)
-    )
+    const client = this.clientForCall(input.auth, botKey)
+    const filter: MemoryReadFilter = input.tags
+      ? { tags: input.tags, tags_match: 'any', dev: false }
+      : buildReadFilter(input.ctx)
+    const basePayload = {
+      query: input.query,
+      max_tokens: 2048,
+      ...(input.types ? { types: input.types } : {})
+    }
+    let res
+    try {
+      res = await client.recall(
+        bankId,
+        { ...basePayload, ...readFilterPayload(filter) },
+        { timeoutMs: input.timeoutMs }
+      )
+    } catch (err) {
+      if (filter.tag_groups && isTagGroupsUnsupportedError(err)) {
+        res = await client.recall(
+          bankId,
+          { ...basePayload, ...readFilterFallbackPayload(filter) },
+          { timeoutMs: input.timeoutMs }
+        )
+      } else {
+        throw err
+      }
+    }
+    const visibleResults = filterVisibleByTags(res.results ?? [], filter)
     return buildRecallResult(bankId, visibleResults, input.maxItems, input.maxChars)
   }
 
@@ -349,7 +387,9 @@ export class HindsightMemoryProvider implements MemoryProvider {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     const client = this.clientForCall(input.auth, botKey)
-    await client.ensureMemoryBank(bankId, `Orca Bot ${input.ctx.botId}`)
+    await client.ensureMemoryBank(bankId, `Orca Bot ${input.ctx.botId}`, {
+      extractionMode: this.extractionModeFor(input.auth)
+    })
     const { documentId, uri, payload } = buildWriteRetain(bankId, input, {
       providerId: this.providerId
     })

@@ -41,6 +41,8 @@ export const MemoryScopeContextSchema = lazyZodSchema(() =>
     projectName: z.string().min(1).optional(),
     repoRoot: z.string().min(1).optional(),
     worktreeId: z.string().min(1).optional(),
+    isMainWorktree: z.boolean().optional(),
+    branch: z.string().min(1).optional(),
     runId: z.string().min(1).optional(),
     dispatchId: z.string().min(1).optional(),
     sessionId: z.string().min(1),

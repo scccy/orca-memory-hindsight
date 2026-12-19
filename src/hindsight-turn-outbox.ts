@@ -169,7 +169,8 @@ export class HindsightTurnOutbox {
   async flushPending(
     client: HindsightHttpClient,
     bankId: string,
-    fallbackBotId?: string
+    fallbackBotId?: string,
+    extractionMode?: unknown
   ): Promise<void> {
     await this.ensureLoaded()
     const bankKey = JSON.stringify([client.endpoint, bankId])
@@ -192,7 +193,7 @@ export class HindsightTurnOutbox {
             break
           }
           const botLabel = queues[0].botId || fallbackBotId || bankId
-          await client.ensureMemoryBank(bankId, `Orca Bot ${botLabel}`)
+          await client.ensureMemoryBank(bankId, `Orca Bot ${botLabel}`, { extractionMode })
           for (const queue of queues) {
             for (const [turnId, entry] of queue.turns) {
               await client.retain(bankId, entry.payload)
@@ -217,7 +218,8 @@ export class HindsightTurnOutbox {
   async stageAndFlush(
     client: HindsightHttpClient,
     bankId: string,
-    input: HindsightAfterTurnInput
+    input: HindsightAfterTurnInput,
+    options: { extractionMode?: unknown } = {}
   ): Promise<void> {
     await this.ensureLoaded()
     const session = JSON.stringify([
@@ -259,6 +261,11 @@ export class HindsightTurnOutbox {
       }
       await this.persist()
     }
-    await this.flushPending(client, bankId, input.ctx.botId)
+    await this.flushPending(
+      client,
+      bankId,
+      input.ctx.botId,
+      options.extractionMode ?? input.auth?.adminConfig?.extractionMode
+    )
   }
 }

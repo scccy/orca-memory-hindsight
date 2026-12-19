@@ -279,13 +279,14 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
       unknown
     >[]
     expect(operations).toEqual(DEFAULT_EXPERIENCE_RELAY_TOOL_OPERATIONS)
-    expect(operations).toHaveLength(7)
+    expect(operations).toHaveLength(8)
     expect(operations).toEqual(
       expect.arrayContaining([
         { name: 'experience.list', access: 'read', scope: 'botPrivate' },
         { name: 'experience.getMode', access: 'read', scope: 'botPrivate' },
         { name: 'experience.decide', access: 'write', scope: 'botPrivate' },
         { name: 'experience.promote', access: 'write', scope: 'botPrivate' },
+        { name: 'experience.discard', access: 'write', scope: 'botPrivate' },
         { name: 'experience.setMode', access: 'write', scope: 'botPrivate' },
         { name: 'recall', access: 'read', scope: 'botPrivate' },
         { name: 'retain', access: 'write', scope: 'botPrivate' }
@@ -338,6 +339,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
         'experience.getMode',
         'experience.decide',
         'experience.promote',
+        'experience.discard',
         ...OLD_TOOL_NAMES
       ].sort()
     )
@@ -383,6 +385,7 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
         'experience.getMode',
         'experience.decide',
         'experience.promote',
+        'experience.discard',
         ...OLD_TOOL_NAMES
       ].sort()
     )
@@ -503,10 +506,10 @@ describe('S08 host contract: relayable MCP entry, tool whitelist, mirror headers
     ).toBe('PERMISSION_DENIED')
     expect(handleSpy).toHaveBeenCalledTimes(callsBefore)
 
-    expect(EXPERIENCE_MCP_TOOL_NAMES).toHaveLength(5)
+    expect(EXPERIENCE_MCP_TOOL_NAMES).toHaveLength(6)
   })
 
-  it('S08-MCP-AC3 mirror headers: five x-orca-memory-* mirror headers are decoded and compared, conflicts/decode errors rejected, and absent fields never fabricated', async () => {
+  it('S08-MCP-AC3 mirror headers: x-orca-memory-* mirror headers are decoded and compared, conflicts/decode errors rejected, and absent fields never fabricated', async () => {
     const scope = trusted()
     const relay = await attachRelay(scope)
     const handleSpy = vi.spyOn(provider.experienceAcceptance, 'handleHostCall')
