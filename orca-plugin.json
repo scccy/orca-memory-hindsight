@@ -37,7 +37,8 @@
           "deepReflect": true,
           "managedPages": true,
           "nativeAclIsolation": false,
-          "degradedFallback": true
+          "degradedFallback": true,
+          "sharedChannelIsolation": true
         },
         "dshConflictHooks": {
           "pluginIds": ["hindsight", "hindsight-coding-agents"],

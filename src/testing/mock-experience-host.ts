@@ -2,7 +2,11 @@ import type {
   ExperienceAcceptanceCallOptions,
   HindsightExperienceAcceptance
 } from '../experience-acceptance.js'
-import type { MemoryScopeContext, MemoryScopePermissions } from '../memory-provider-spi.js'
+import type {
+  MemoryChatVisibility,
+  MemoryScopeContext,
+  MemoryScopePermissions
+} from '../memory-provider-spi.js'
 
 /**
  * In-memory mock of the Orca host boundary for S08 plugin-side tests.
@@ -39,6 +43,12 @@ export type MockHostV1Context = {
   lineageRootId: string
   sessionRole: MockHostSessionRole
   permissions: MemoryScopePermissions
+  chatVisibility?: MemoryChatVisibility
+  isSharedChannel?: boolean
+  externalWorkspaceId?: string
+  externalChannelId?: string
+  requesterId?: string
+  isOwnerRequester?: boolean
   /** Optional so tests can model legacy/partial contexts and missing caller. */
   caller?: MockHostCaller
   /** Not passed by host v1; kept only to test optional consistency hint behavior. */
@@ -63,6 +73,12 @@ export type MockHostTrustedContextInput = {
   lineageRootId?: string
   sessionRole?: MockHostSessionRole
   permissions?: Partial<MemoryScopePermissions>
+  chatVisibility?: MemoryChatVisibility
+  isSharedChannel?: boolean
+  externalWorkspaceId?: string
+  externalChannelId?: string
+  requesterId?: string
+  isOwnerRequester?: boolean
   caller?: { kind?: MockHostCallerKind; id?: string } | null
   reviewMode?: MockHostReviewMode
 }
@@ -171,6 +187,22 @@ export function createMockHostTrustedContext(
       ...DEFAULT_MOCK_HOST_PERMISSIONS,
       ...(overrides.permissions ?? {})
     },
+    ...(overrides.chatVisibility !== undefined
+      ? { chatVisibility: overrides.chatVisibility }
+      : {}),
+    ...(overrides.isSharedChannel !== undefined
+      ? { isSharedChannel: overrides.isSharedChannel }
+      : {}),
+    ...(overrides.externalWorkspaceId !== undefined
+      ? { externalWorkspaceId: overrides.externalWorkspaceId }
+      : {}),
+    ...(overrides.externalChannelId !== undefined
+      ? { externalChannelId: overrides.externalChannelId }
+      : {}),
+    ...(overrides.requesterId !== undefined ? { requesterId: overrides.requesterId } : {}),
+    ...(overrides.isOwnerRequester !== undefined
+      ? { isOwnerRequester: overrides.isOwnerRequester }
+      : {}),
     ...(caller ? { caller } : {}),
     ...(overrides.reviewMode ? { reviewMode: overrides.reviewMode } : {})
   }

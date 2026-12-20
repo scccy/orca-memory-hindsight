@@ -10,7 +10,13 @@ export const MOCK_MIRROR_HEADERS = {
   callerKind: 'x-orca-memory-caller-kind',
   callerId: 'x-orca-memory-caller-id',
   isMainWorktree: 'x-orca-memory-is-main-worktree',
-  branch: 'x-orca-memory-branch'
+  branch: 'x-orca-memory-branch',
+  chatVisibility: 'x-orca-memory-chat-visibility',
+  isSharedChannel: 'x-orca-memory-is-shared-channel',
+  externalWorkspaceId: 'x-orca-memory-external-workspace-id',
+  externalChannelId: 'x-orca-memory-external-channel-id',
+  requesterId: 'x-orca-memory-requester-id',
+  isOwnerRequester: 'x-orca-memory-is-owner-requester'
 } as const
 
 export type MockRelayAuthOverride = 'valid' | 'omit' | 'wrong' | 'forged'
@@ -76,7 +82,19 @@ export function mockHostV1ToMemoryScopeContext(scope: MockHostV1Context): Memory
     sessionId: scope.sessionId,
     lineageRootId: scope.lineageRootId,
     sessionRole: scope.sessionRole,
-    permissions: { ...scope.permissions }
+    permissions: { ...scope.permissions },
+    ...(scope.chatVisibility !== undefined ? { chatVisibility: scope.chatVisibility } : {}),
+    ...(scope.isSharedChannel !== undefined ? { isSharedChannel: scope.isSharedChannel } : {}),
+    ...(scope.externalWorkspaceId !== undefined
+      ? { externalWorkspaceId: scope.externalWorkspaceId }
+      : {}),
+    ...(scope.externalChannelId !== undefined
+      ? { externalChannelId: scope.externalChannelId }
+      : {}),
+    ...(scope.requesterId !== undefined ? { requesterId: scope.requesterId } : {}),
+    ...(scope.isOwnerRequester !== undefined
+      ? { isOwnerRequester: scope.isOwnerRequester }
+      : {})
   }
 }
 
@@ -100,6 +118,24 @@ function mirrorEntries(scope: MockHostV1Context): [string, string][] {
   if (scope.caller !== undefined) {
     entries.push([MOCK_MIRROR_HEADERS.callerKind, scope.caller.kind])
     entries.push([MOCK_MIRROR_HEADERS.callerId, scope.caller.id])
+  }
+  if (scope.chatVisibility !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.chatVisibility, scope.chatVisibility])
+  }
+  if (scope.isSharedChannel !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.isSharedChannel, String(scope.isSharedChannel)])
+  }
+  if (scope.externalWorkspaceId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.externalWorkspaceId, scope.externalWorkspaceId])
+  }
+  if (scope.externalChannelId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.externalChannelId, scope.externalChannelId])
+  }
+  if (scope.requesterId !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.requesterId, scope.requesterId])
+  }
+  if (scope.isOwnerRequester !== undefined) {
+    entries.push([MOCK_MIRROR_HEADERS.isOwnerRequester, String(scope.isOwnerRequester)])
   }
   return entries
 }

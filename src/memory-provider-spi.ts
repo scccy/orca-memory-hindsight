@@ -5,6 +5,7 @@ export type {
   MemoryBrowseEntry,
   MemoryBrowseInput,
   MemoryBrowseResult,
+  MemoryChatVisibility,
   MemoryForgetInput,
   MemoryForgetResult,
   MemoryProvider,

@@ -94,7 +94,8 @@ describe('orca-memory-hindsight plugin', () => {
       deepReflect: true,
       managedPages: true,
       nativeAclIsolation: false,
-      degradedFallback: true
+      degradedFallback: true,
+      sharedChannelIsolation: true
     })
     const adminFields = Array.isArray(provider.adminConfigSchema)
       ? provider.adminConfigSchema.filter(isRecord)

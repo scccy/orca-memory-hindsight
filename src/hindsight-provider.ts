@@ -69,10 +69,12 @@ import { HindsightSharedKnowledge, resolveEffectiveBankId } from './shared-knowl
 import { runBeforeTurnFallbackChain } from './turn-injection.js'
 import {
   buildReadFilter,
+  ChatIsolationError,
   filterVisibleByTags,
   isTagGroupsUnsupportedError,
   readFilterFallbackPayload,
   readFilterPayload,
+  resolveChatIsolation,
   type MemoryReadFilter
 } from './memory-isolation.js'
 
@@ -254,6 +256,21 @@ export class HindsightMemoryProvider implements MemoryProvider {
     ctx: MemoryScopeContext,
     auth?: MemoryProviderResolvedAuth
   ): Promise<MemoryScopeBinding[]> {
+    const chat = resolveChatIsolation(ctx)
+    if (chat.kind !== 'baseline') {
+      const tag = chat.kind === 'fail-closed' ? 'none' : chat.isolationTag
+      return [
+        {
+          id: 'session-scratch',
+          label: 'Chat Session Scratch',
+          permission:
+            chat.kind === 'fail-closed' ? 'none' : chat.canWrite ? 'rw' : 'ro',
+          location: `Restricted chat scope (tags: ${tag})`,
+          description:
+            'Restricted chat isolation scope. Owner private and project memory are not accessible.'
+        }
+      ]
+    }
     return buildHindsightScopes(ctx, this.effectiveBotConfig(auth))
   }
 
@@ -289,6 +306,11 @@ export class HindsightMemoryProvider implements MemoryProvider {
       timeoutMs?: number
     }
   ): Promise<MemoryRecallResult | null> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind === 'fail-closed' || (chat.kind !== 'baseline' && !chat.canRead)) {
+      this.degradedState = { degraded: false }
+      return null
+    }
     const mode = resolveInjectMode(
       input.mode,
       input.auth?.botConfig?.autoInjectMode,
@@ -303,7 +325,9 @@ export class HindsightMemoryProvider implements MemoryProvider {
       input.timeoutMs ??
       parseTimeoutMs(input.auth?.adminConfig?.reflectTimeoutMs, this.defaultReflectTimeoutMs)
     const client = this.clientForCall(input.auth, botKey)
-    await syncCodingBankTemplateBestEffort(client, bankId, this.extractionModeFor(input.auth))
+    if (chat.kind === 'baseline') {
+      await syncCodingBankTemplateBestEffort(client, bankId, this.extractionModeFor(input.auth))
+    }
 
     const outcome = await runBeforeTurnFallbackChain({
       client,
@@ -319,6 +343,10 @@ export class HindsightMemoryProvider implements MemoryProvider {
   }
 
   async afterTurn(input: HindsightAfterTurnInput): Promise<void> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind === 'fail-closed' || (chat.kind !== 'baseline' && !chat.canWrite)) {
+      return
+    }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     await this.outbox.stageAndFlush(this.clientForCall(input.auth, botKey), bankId, input, {
@@ -348,12 +376,17 @@ export class HindsightMemoryProvider implements MemoryProvider {
       timeoutMs?: number
     }
   ): Promise<MemoryRecallResult> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind === 'fail-closed' || (chat.kind !== 'baseline' && !chat.canRead)) {
+      return { items: [] }
+    }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'read', input.auth, input.ctx.botId)
     const client = this.clientForCall(input.auth, botKey)
-    const filter: MemoryReadFilter = input.tags
-      ? { tags: input.tags, tags_match: 'any', dev: false }
-      : buildReadFilter(input.ctx)
+    const filter: MemoryReadFilter =
+      chat.kind === 'baseline' && input.tags
+        ? { tags: input.tags, tags_match: 'any', dev: false }
+        : buildReadFilter(input.ctx)
     const basePayload = {
       query: input.query,
       max_tokens: 2048,
@@ -384,6 +417,17 @@ export class HindsightMemoryProvider implements MemoryProvider {
   async write(
     input: MemoryWriteInput & { auth?: MemoryProviderResolvedAuth }
   ): Promise<MemoryWriteResult> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind === 'fail-closed') {
+      throw new ChatIsolationError(
+        'Memory write is not permitted for this chat context (fail-closed isolation)'
+      )
+    }
+    if (chat.kind !== 'baseline' && !chat.canWrite) {
+      throw new ChatIsolationError(
+        'Memory write is not permitted: sessionScratch only allows read access'
+      )
+    }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     const client = this.clientForCall(input.auth, botKey)
@@ -400,6 +444,10 @@ export class HindsightMemoryProvider implements MemoryProvider {
   async forget(
     input: MemoryForgetInput & { auth?: MemoryProviderResolvedAuth }
   ): Promise<MemoryForgetResult> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind !== 'baseline') {
+      throw new ChatIsolationError('Memory forget is not permitted in restricted chat contexts')
+    }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     return forgetMemories(
@@ -412,6 +460,10 @@ export class HindsightMemoryProvider implements MemoryProvider {
   async browse(
     input: MemoryBrowseInput & { auth?: MemoryProviderResolvedAuth }
   ): Promise<MemoryBrowseResult> {
+    const chat = resolveChatIsolation(input.ctx)
+    if (chat.kind !== 'baseline') {
+      throw new ChatIsolationError('Memory browse is not permitted in restricted chat contexts')
+    }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'read', input.auth, input.ctx.botId)
     return browseBank(
@@ -440,6 +492,7 @@ export class HindsightMemoryProvider implements MemoryProvider {
     ctx: MemoryScopeContext,
     auth?: MemoryProviderResolvedAuth
   ): Promise<MemorySessionMcpConfig | null> {
+    const chat = resolveChatIsolation(ctx)
     if (this.experienceMcpServer) {
       await this.experienceMcpServer.start()
       const credential = this.experienceMcpServer.issueSessionCredential(ctx.sessionId, {
@@ -452,8 +505,13 @@ export class HindsightMemoryProvider implements MemoryProvider {
         transport: 'http',
         url: this.experienceMcpServer.url,
         headers: { [credential.headerName]: credential.headerValue },
-        toolOperations: this.experienceMcpServer.getToolOperations()
+        toolOperations: this.experienceMcpServer.getToolOperations(ctx)
       }
+    }
+    if (chat.kind !== 'baseline') {
+      // Direct upstream MCP cannot enforce chat isolation; refuse to hand out a
+      // bypass when the controlled relay server is not configured.
+      return null
     }
     const { endpoint, adminToken } = resolveEndpointAndToken(
       this.defaultAdminConfig,

@@ -1,4 +1,8 @@
-import type { MemoryScopePermissions } from './contracts/memory-providers/memory-provider-schemas.js'
+import {
+  MEMORY_CHAT_VISIBILITIES,
+  type MemoryChatVisibility,
+  type MemoryScopePermissions
+} from './contracts/memory-providers/memory-provider-schemas.js'
 
 /**
  * Draft assumptions for S08 host/plugin handoff.
@@ -38,6 +42,13 @@ export type HostTrustedContext = {
   branch?: string
   runId: string
   dispatchId: string
+  /** Chat visibility resolved by the trusted host (read-only, host controlled). */
+  chatVisibility?: MemoryChatVisibility
+  isSharedChannel?: boolean
+  externalWorkspaceId?: string
+  externalChannelId?: string
+  requesterId?: string
+  isOwnerRequester?: boolean
   /** Current effective permissions resolved by the trusted host. */
   permissions: MemoryScopePermissions
   /** Optional host-observed review mode; plugin's persisted switch is authoritative. */
@@ -55,6 +66,12 @@ export type HostTrustedContextFieldMap = {
   branch: string
   runId: string
   dispatchId: string
+  chatVisibility: string
+  isSharedChannel: string
+  externalWorkspaceId: string
+  externalChannelId: string
+  requesterId: string
+  isOwnerRequester: string
   permissions: string
   reviewMode: string
 }
@@ -70,6 +87,12 @@ export const DRAFT_HOST_CONTEXT_FIELD_NAMES: HostTrustedContextFieldMap = {
   branch: 'branch',
   runId: 'runId',
   dispatchId: 'dispatchId',
+  chatVisibility: 'chatVisibility',
+  isSharedChannel: 'isSharedChannel',
+  externalWorkspaceId: 'externalWorkspaceId',
+  externalChannelId: 'externalChannelId',
+  requesterId: 'requesterId',
+  isOwnerRequester: 'isOwnerRequester',
   permissions: 'permissions',
   reviewMode: 'reviewMode'
 }
@@ -146,6 +169,13 @@ function isHostCallerKind(value: unknown): value is HostCallerKind {
 
 function isAcceptanceMode(value: unknown): value is AcceptanceMode {
   return typeof value === 'string' && (ACCEPTANCE_MODES as readonly string[]).includes(value)
+}
+
+function isMemoryChatVisibility(value: unknown): value is MemoryChatVisibility {
+  return (
+    typeof value === 'string' &&
+    (MEMORY_CHAT_VISIBILITIES as readonly string[]).includes(value)
+  )
 }
 
 function isMemoryScopePermission(value: unknown): value is MemoryScopePermission {
@@ -277,6 +307,52 @@ function parseHostTrustedContext(
       : parseNonEmptyString(value.branch, ['branch'], issues)
   const runId = parseNonEmptyString(value.runId, ['runId'], issues)
   const dispatchId = parseNonEmptyString(value.dispatchId, ['dispatchId'], issues)
+  let chatVisibility: MemoryChatVisibility | undefined
+  if (value.chatVisibility !== undefined) {
+    if (isMemoryChatVisibility(value.chatVisibility)) {
+      chatVisibility = value.chatVisibility
+    } else {
+      pushIssue(
+        issues,
+        ['chatVisibility'],
+        typeof value.chatVisibility === 'string'
+          ? `Invalid option: expected one of ${optionList(MEMORY_CHAT_VISIBILITIES)}`
+          : `Invalid input: expected string, received ${receivedType(value.chatVisibility)}`
+      )
+    }
+  }
+  const readOptionalBoolean = (
+    field: string,
+    fieldPath: string
+  ): boolean | undefined => {
+    const raw = value[field]
+    if (raw === undefined) {
+      return undefined
+    }
+    if (typeof raw === 'boolean') {
+      return raw
+    }
+    pushIssue(
+      issues,
+      [fieldPath],
+      `Invalid input: expected boolean, received ${receivedType(raw)}`
+    )
+    return undefined
+  }
+  const isSharedChannel = readOptionalBoolean('isSharedChannel', 'isSharedChannel')
+  const isOwnerRequester = readOptionalBoolean('isOwnerRequester', 'isOwnerRequester')
+  const externalWorkspaceId =
+    value.externalWorkspaceId === undefined
+      ? undefined
+      : parseNonEmptyString(value.externalWorkspaceId, ['externalWorkspaceId'], issues)
+  const externalChannelId =
+    value.externalChannelId === undefined
+      ? undefined
+      : parseNonEmptyString(value.externalChannelId, ['externalChannelId'], issues)
+  const requesterId =
+    value.requesterId === undefined
+      ? undefined
+      : parseNonEmptyString(value.requesterId, ['requesterId'], issues)
   const permissions = parseMemoryScopePermissions(value.permissions, ['permissions'], issues)
   const reviewMode =
     value.reviewMode === undefined
@@ -301,6 +377,12 @@ function parseHostTrustedContext(
     ...(branch !== undefined ? { branch } : {}),
     runId,
     dispatchId,
+    ...(chatVisibility !== undefined ? { chatVisibility } : {}),
+    ...(isSharedChannel !== undefined ? { isSharedChannel } : {}),
+    ...(externalWorkspaceId !== undefined ? { externalWorkspaceId } : {}),
+    ...(externalChannelId !== undefined ? { externalChannelId } : {}),
+    ...(requesterId !== undefined ? { requesterId } : {}),
+    ...(isOwnerRequester !== undefined ? { isOwnerRequester } : {}),
     permissions,
     ...(reviewMode !== undefined ? { reviewMode } : {})
   }
@@ -388,6 +470,12 @@ export function createHostTrustedContextAdapter(
       const rawWorktreeId = readField(input, merged, 'worktreeId')
       const rawIsMainWorktree = readField(input, merged, 'isMainWorktree')
       const rawBranch = readField(input, merged, 'branch')
+      const rawChatVisibility = readField(input, merged, 'chatVisibility')
+      const rawIsSharedChannel = readField(input, merged, 'isSharedChannel')
+      const rawExternalWorkspaceId = readField(input, merged, 'externalWorkspaceId')
+      const rawExternalChannelId = readField(input, merged, 'externalChannelId')
+      const rawRequesterId = readField(input, merged, 'requesterId')
+      const rawIsOwnerRequester = readField(input, merged, 'isOwnerRequester')
       const candidate: Record<string, unknown> = {
         caller,
         targetBotId: readField(input, merged, 'targetBotId'),
@@ -397,6 +485,18 @@ export function createHostTrustedContextAdapter(
         ...(rawBranch === undefined ? {} : { branch: rawBranch }),
         runId: readField(input, merged, 'runId'),
         dispatchId: readField(input, merged, 'dispatchId'),
+        ...(rawChatVisibility === undefined ? {} : { chatVisibility: rawChatVisibility }),
+        ...(rawIsSharedChannel === undefined ? {} : { isSharedChannel: rawIsSharedChannel }),
+        ...(rawExternalWorkspaceId === undefined
+          ? {}
+          : { externalWorkspaceId: rawExternalWorkspaceId }),
+        ...(rawExternalChannelId === undefined
+          ? {}
+          : { externalChannelId: rawExternalChannelId }),
+        ...(rawRequesterId === undefined ? {} : { requesterId: rawRequesterId }),
+        ...(rawIsOwnerRequester === undefined
+          ? {}
+          : { isOwnerRequester: rawIsOwnerRequester }),
         permissions: readField(input, merged, 'permissions'),
         ...(rawReviewMode === undefined ? {} : { reviewMode: rawReviewMode })
       }
