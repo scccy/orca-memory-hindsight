@@ -16,6 +16,9 @@ import {
   isolationObservationScopes,
   readFilterFallbackPayload,
   readFilterPayload,
+  resolveChatIsolation,
+  type ChatIsolationDecision,
+  type MemoryIsolationContext,
   type MemoryReadFilter
 } from './memory-isolation.js'
 import type { MemorySessionMcpToolOperation } from './contracts/memory-providers/memory-provider-schemas.js'
@@ -47,7 +50,13 @@ export const DEFAULT_MIRROR_SCOPE_HEADERS = {
   callerKind: 'x-orca-memory-caller-kind',
   callerId: 'x-orca-memory-caller-id',
   isMainWorktree: 'x-orca-memory-is-main-worktree',
-  branch: 'x-orca-memory-branch'
+  branch: 'x-orca-memory-branch',
+  chatVisibility: 'x-orca-memory-chat-visibility',
+  isSharedChannel: 'x-orca-memory-is-shared-channel',
+  externalWorkspaceId: 'x-orca-memory-external-workspace-id',
+  externalChannelId: 'x-orca-memory-external-channel-id',
+  requesterId: 'x-orca-memory-requester-id',
+  isOwnerRequester: 'x-orca-memory-is-owner-requester'
 } as const
 export type MirrorScopeHeaderName = keyof typeof DEFAULT_MIRROR_SCOPE_HEADERS
 export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18'
@@ -76,6 +85,28 @@ const OWNERSHIP_METADATA_KEYS = [
   'runId',
   'dispatchId'
 ] as const
+
+const CHAT_IDENTITY_METADATA_KEYS = [
+  'chatVisibility',
+  'isSharedChannel',
+  'externalWorkspaceId',
+  'externalChannelId',
+  'requesterId',
+  'isOwnerRequester'
+] as const
+
+const FORBIDDEN_CHAT_IDENTITY_ARG_KEYS = new Set([
+  'chatvisibility',
+  'issharedchannel',
+  'externalworkspaceid',
+  'externalchannelid',
+  'requesterid',
+  'isownerrequester',
+  'chatcontext',
+  'sharedchannel'
+])
+
+const RESTRICTED_CHAT_ALLOWED_TOOLS = new Set(['recall', 'reflect', 'retain'])
 
 function isOwnershipNamespaceTag(tag: string): boolean {
   return (
@@ -719,8 +750,27 @@ export class ExperienceMcpHttpServer {
     return this.baseUrl
   }
 
-  getToolOperations(): MemorySessionMcpToolOperation[] {
-    return this.toolOperations.map((operation) => ({ ...operation }))
+  getToolOperations(ctx?: MemoryIsolationContext): MemorySessionMcpToolOperation[] {
+    if (ctx === undefined) {
+      return this.toolOperations.map((operation) => ({ ...operation }))
+    }
+    const chat = resolveChatIsolation(ctx)
+    if (chat.kind === 'baseline') {
+      return this.toolOperations.map((operation) => ({ ...operation }))
+    }
+    if (chat.kind === 'fail-closed') {
+      return []
+    }
+    return this.toolOperations
+      .filter((operation) => RESTRICTED_CHAT_ALLOWED_TOOLS.has(operation.name))
+      .filter((operation) =>
+        operation.access === 'read' ? chat.canRead : chat.canWrite
+      )
+      .map((operation) => ({
+        name: operation.name,
+        access: operation.access,
+        scope: 'sessionScratch' as const
+      }))
   }
 
   private resolveToolOperations(
@@ -1139,13 +1189,16 @@ export class ExperienceMcpHttpServer {
     const tools: McpToolDefinition[] = []
 
     if (rawScope) {
-      for (const definition of ACCEPTANCE_TOOLS) {
-        if (!this.toolOperations.some((operation) => operation.name === definition.name)) {
-          continue
-        }
-        const access = await this.options.acceptance.checkToolAccess(rawScope, definition.name)
-        if (access.ok) {
-          tools.push(definition)
+      const chat = this.chatIsolation(rawScope)
+      if (chat.kind === 'baseline') {
+        for (const definition of ACCEPTANCE_TOOLS) {
+          if (!this.toolOperations.some((operation) => operation.name === definition.name)) {
+            continue
+          }
+          const access = await this.options.acceptance.checkToolAccess(rawScope, definition.name)
+          if (access.ok) {
+            tools.push(definition)
+          }
         }
       }
       if (this.toolOperations.some((operation) => !ACCEPTANCE_TOOL_SET.has(operation.name))) {
@@ -1265,6 +1318,16 @@ export class ExperienceMcpHttpServer {
       })
       return
     }
+    const forgedKey = Object.keys(args).find((key) =>
+      FORBIDDEN_CHAT_IDENTITY_ARG_KEYS.has(key.toLowerCase())
+    )
+    if (forgedKey !== undefined) {
+      this.sendToolFailure(res, id, {
+        code: 'INVALID_REQUEST',
+        message: `Tool arguments must not override trusted chat identity fields: ${forgedKey}`
+      })
+      return
+    }
 
     if (ACCEPTANCE_TOOL_SET.has(name)) {
       if (!this.toolOperations.some((operation) => operation.name === name)) {
@@ -1308,6 +1371,14 @@ export class ExperienceMcpHttpServer {
       this.sendToolFailure(res, id, {
         code: 'INVALID_HOST_CONTEXT',
         message: 'Missing trusted host scope header for an acceptance tool'
+      })
+      return
+    }
+    const chat = this.chatIsolation(rawScope)
+    if (chat.kind !== 'baseline') {
+      this.sendToolFailure(res, id, {
+        code: 'PERMISSION_DENIED',
+        message: 'Experience acceptance tools are not available in restricted chat contexts'
       })
       return
     }
@@ -1418,6 +1489,7 @@ export class ExperienceMcpHttpServer {
       this.sendToolFailure(res, id, accessError)
       return
     }
+    const chat = this.chatIsolation(rawScope)
     const rawArgs = params.arguments
     const requestedBankId =
       isRecord(rawArgs) &&
@@ -1447,23 +1519,36 @@ export class ExperienceMcpHttpServer {
         isolationFields.runId !== undefined ||
         isolationFields.dispatchId !== undefined ||
         isolationFields.isMainWorktree !== undefined ||
-        isolationFields.branch !== undefined
+        isolationFields.branch !== undefined ||
+        isolationFields.chatVisibility !== undefined ||
+        isolationFields.isSharedChannel !== undefined ||
+        isolationFields.externalWorkspaceId !== undefined ||
+        isolationFields.externalChannelId !== undefined ||
+        isolationFields.requesterId !== undefined ||
+        isolationFields.isOwnerRequester !== undefined
       readFilter = adapted
         ? buildReadFilter(adapted)
         : hasIsolationFields
           ? buildReadFilter(isolationFields)
           : undefined
-      if (readFilter && isRecord(params.arguments)) {
-        const args = { ...params.arguments }
-        callerSpecifiedReadTags =
-          args.tags !== undefined ||
-          args.tags_match !== undefined ||
-          args.tag_groups !== undefined
-        if (
-          !callerSpecifiedReadTags
-        ) {
+      if (readFilter && (chat.kind !== 'baseline' || isRecord(params.arguments))) {
+        const args = isRecord(params.arguments) ? { ...params.arguments } : {}
+        if (chat.kind !== 'baseline') {
+          // Restricted chat: the trusted isolation filter is authoritative and
+          // cannot be widened or replaced by caller-supplied tags.
+          delete args.tag_groups
           Object.assign(args, readFilterPayload(readFilter))
+          callerSpecifiedReadTags = false
           readFilterInjected = true
+        } else {
+          callerSpecifiedReadTags =
+            args.tags !== undefined ||
+            args.tags_match !== undefined ||
+            args.tag_groups !== undefined
+          if (!callerSpecifiedReadTags) {
+            Object.assign(args, readFilterPayload(readFilter))
+            readFilterInjected = true
+          }
         }
         forwardParams = { ...params, arguments: args }
       }
@@ -1596,6 +1681,12 @@ export class ExperienceMcpHttpServer {
     }
   }
 
+  private chatIsolation(rawScope: JsonRecord): ChatIsolationDecision {
+    return resolveChatIsolation(
+      isolationContextFromRawScope(rawScope, this.scopeAdapter.fieldNames)
+    )
+  }
+
   private extractBotId(rawScope: JsonRecord): string | undefined {
     const fieldName = this.scopeAdapter.fieldNames.targetBotId
     const value = rawScope[fieldName]
@@ -1646,6 +1737,20 @@ export class ExperienceMcpHttpServer {
     name: string,
     params: JsonRecord
   ): { ok: true; params: JsonRecord } | { ok: false; error: PluginFailure } {
+    const chat = this.chatIsolation(rawScope)
+    if (chat.kind === 'fail-closed') {
+      return {
+        ok: false,
+        error: {
+          code: 'PERMISSION_DENIED',
+          message:
+            'Trusted chat isolation is fail-closed: verified chat identity and sessionScratch permission are required'
+        }
+      }
+    }
+    if (chat.kind !== 'baseline') {
+      return this.prepareRestrictedRetainParams(rawScope, chat, name, params)
+    }
     const dispatchState = this.dispatchScopeState(rawScope)
     if (dispatchState.kind === 'invalid') {
       return {
@@ -1780,6 +1885,100 @@ export class ExperienceMcpHttpServer {
     }
   }
 
+  private prepareRestrictedRetainParams(
+    rawScope: JsonRecord,
+    chat: Extract<ChatIsolationDecision, { kind: 'shared-channel' | 'non-owner' }>,
+    name: string,
+    params: JsonRecord
+  ): { ok: true; params: JsonRecord } | { ok: false; error: PluginFailure } {
+    if (!chat.canWrite) {
+      return {
+        ok: false,
+        error: {
+          code: 'PERMISSION_DENIED',
+          message: 'Current sessionScratch permission does not allow writing through the relay entry'
+        }
+      }
+    }
+    const rawArgs = params.arguments
+    if (rawArgs !== undefined && !isRecord(rawArgs)) {
+      return {
+        ok: false,
+        error: { code: 'INVALID_REQUEST', message: `${name} arguments must be an object` }
+      }
+    }
+    const args: JsonRecord = rawArgs ?? {}
+    let originalMetadata: JsonRecord = {}
+    if (args.metadata !== undefined) {
+      if (!isRecord(args.metadata)) {
+        return {
+          ok: false,
+          error: { code: 'INVALID_REQUEST', message: `${name} metadata must be an object` }
+        }
+      }
+      originalMetadata = { ...args.metadata }
+    }
+    let documentSuffix: string
+    if (args.document_id !== undefined) {
+      if (typeof args.document_id !== 'string' || args.document_id.trim() === '') {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_REQUEST',
+            message: `${name} document_id must be a non-empty string`
+          }
+        }
+      }
+      documentSuffix = args.document_id.trim()
+    } else {
+      documentSuffix = randomUUID()
+    }
+    const botId = this.extractBotId(rawScope)
+    const bankId = botId ? this.resolveBankId(botId) : ''
+    const retainNamespaceKey = `${bankId}|${chat.isolationTag}`
+    let usedDocumentIds = this.usedRetainDocumentIds.get(retainNamespaceKey)
+    if (!usedDocumentIds) {
+      usedDocumentIds = new Set<string>()
+      this.usedRetainDocumentIds.set(retainNamespaceKey, usedDocumentIds)
+    }
+    if (usedDocumentIds.has(documentSuffix)) {
+      documentSuffix = `${documentSuffix}::${randomUUID()}`
+    }
+    usedDocumentIds.add(documentSuffix)
+    const sanitizedMetadata: JsonRecord = {}
+    for (const [key, value] of Object.entries(originalMetadata)) {
+      if (OWNERSHIP_METADATA_KEYS.includes(key as (typeof OWNERSHIP_METADATA_KEYS)[number])) {
+        continue
+      }
+      if (
+        CHAT_IDENTITY_METADATA_KEYS.includes(
+          key as (typeof CHAT_IDENTITY_METADATA_KEYS)[number]
+        )
+      ) {
+        continue
+      }
+      sanitizedMetadata[key] = value
+    }
+    return {
+      ok: true,
+      params: {
+        ...params,
+        arguments: {
+          ...args,
+          document_id: `${chat.isolationTag}::${documentSuffix}`,
+          tags: [chat.isolationTag],
+          observation_scopes: [[chat.isolationTag]],
+          metadata: {
+            ...sanitizedMetadata,
+            source: 'orca',
+            ...(botId !== undefined ? { botId } : {}),
+            chatVisibility: chat.chatVisibility
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Authorization for ordinary Hindsight MCP proxy tools.
    *
@@ -1818,6 +2017,7 @@ export class ExperienceMcpHttpServer {
     }
     const rawCaller = rawScope[fieldNames.caller]
     let hasCaller = false
+    let callerKindValue: string | undefined
     if (rawCaller !== undefined && rawCaller !== null) {
       if (!isRecord(rawCaller)) {
         return {
@@ -1840,18 +2040,55 @@ export class ExperienceMcpHttpServer {
         }
       }
       hasCaller = true
+      callerKindValue = callerKind
       if (callerKind === 'bot' && callerId !== botId) {
         return {
           code: 'CALLER_UNAUTHORIZED',
           message: 'Only the dispatch-main Bot may use this relay scope'
         }
       }
-      if (callerKind === 'user' && this.options.allowUserUpstreamProxyTools !== true) {
+    }
+    const chat = this.chatIsolation(rawScope)
+    if (chat.kind === 'fail-closed') {
+      if (callerKindValue === 'user' && this.options.allowUserUpstreamProxyTools !== true) {
         return {
           code: 'CALLER_UNAUTHORIZED',
           message:
             'Authenticated user callers may only use listed acceptance operations, not generic upstream tools'
         }
+      }
+      return {
+        code: 'PERMISSION_DENIED',
+        message:
+          'Trusted chat isolation is fail-closed: verified chat identity and sessionScratch permission are required'
+      }
+    }
+    if (chat.kind !== 'baseline') {
+      if (!RESTRICTED_CHAT_ALLOWED_TOOLS.has(name)) {
+        return {
+          code: 'UNSUPPORTED_OPERATION',
+          message: `Tool is not available in restricted chat contexts: ${name}`
+        }
+      }
+      if (operation.access === 'read' && !chat.canRead) {
+        return {
+          code: 'PERMISSION_DENIED',
+          message: 'Current sessionScratch permission does not allow reading through the relay entry'
+        }
+      }
+      if (operation.access === 'write' && !chat.canWrite) {
+        return {
+          code: 'PERMISSION_DENIED',
+          message: 'Current sessionScratch permission does not allow writing through the relay entry'
+        }
+      }
+      return null
+    }
+    if (callerKindValue === 'user' && this.options.allowUserUpstreamProxyTools !== true) {
+      return {
+        code: 'CALLER_UNAUTHORIZED',
+        message:
+          'Authenticated user callers may only use listed acceptance operations, not generic upstream tools'
       }
     }
     const rawPermissions = rawScope[fieldNames.permissions]
@@ -1996,6 +2233,24 @@ export class ExperienceMcpHttpServer {
           break
         case 'branch':
           expected = raw[fieldNames.branch]
+          break
+        case 'chatVisibility':
+          expected = raw[fieldNames.chatVisibility]
+          break
+        case 'isSharedChannel':
+          expected = raw[fieldNames.isSharedChannel]
+          break
+        case 'externalWorkspaceId':
+          expected = raw[fieldNames.externalWorkspaceId]
+          break
+        case 'externalChannelId':
+          expected = raw[fieldNames.externalChannelId]
+          break
+        case 'requesterId':
+          expected = raw[fieldNames.requesterId]
+          break
+        case 'isOwnerRequester':
+          expected = raw[fieldNames.isOwnerRequester]
           break
       }
       const expectedText =

@@ -47,7 +47,13 @@ async function runInjectionStep(
       throw err
     }
     const basedOn = res?.based_on?.memories ?? []
-    if (basedOn.some((memory) => memory.tags && !filterVisibleByTags([memory], filter).length)) {
+    if (
+      basedOn.some((memory) =>
+        memory.tags === undefined
+          ? filter.isolationTag !== undefined || filter.denyAll === true
+          : !filterVisibleByTags([memory], filter).length
+      )
+    ) {
       throw new Error('reflect result referenced memories outside the current isolation scope')
     }
     return res?.text?.trim() || null

@@ -9,8 +9,10 @@ import {
 import { HindsightHttpClient } from './hindsight-client.js'
 import type { HindsightRecallResultItem, HindsightRetainRequest } from './hindsight-types.js'
 import {
+  CHAT_ISOLATION_DENIED_TAG,
   isolationObservationScopes,
   isolationRetainTags,
+  resolveChatIsolation,
   resolveIsolation
 } from './memory-isolation.js'
 import type {
@@ -140,6 +142,30 @@ export function buildAfterTurnRetain(
   // extractionMode now drives the bank-level retain_extraction_mode sync; the
   // per-item strategy must be a bank retain_strategy name, not an extraction mode.
   void extractionRaw
+  const chat = resolveChatIsolation(input.ctx)
+  if (chat.kind !== 'baseline') {
+    const tag = chat.kind === 'fail-closed' ? CHAT_ISOLATION_DENIED_TAG : chat.isolationTag
+    return {
+      async: true,
+      operation_id: randomUUID(),
+      items: [
+        {
+          content,
+          context: buildScopeSourceContext(input.ctx),
+          document_id: `${tag}::turn::${input.ctx.sessionId}::${input.turnId}`,
+          tags: [tag],
+          observation_scopes: [[tag]],
+          strategy: 'conversation',
+          metadata: {
+            source: 'orca',
+            botId: input.ctx.botId,
+            outcome: input.outcome ?? 'completed',
+            ...(chat.kind !== 'fail-closed' ? { chatVisibility: chat.chatVisibility } : {})
+          }
+        }
+      ]
+    }
+  }
   const ownership = ownershipForRetain(input.ctx, ownershipOptions.providerId)
   const ownershipBankId = ownershipOptions.bankId
   const dispatchScoped = ownership !== null && ownershipBankId !== undefined
@@ -192,6 +218,63 @@ export function buildWriteRetain(
 ): { documentId: string; uri: string; payload: HindsightRetainRequest } {
   const correctionTopic = parseCorrectionTopic(input.content)
   const topicSlug = correctionTopic ? correctionKey(correctionTopic) : undefined
+  const chat = resolveChatIsolation(input.ctx)
+  if (chat.kind !== 'baseline') {
+    const tag = chat.kind === 'fail-closed' ? CHAT_ISOLATION_DENIED_TAG : chat.isolationTag
+    const documentId = `${tag}::${
+      topicSlug ? `correction::${topicSlug}` : `note::${randomUUID()}`
+    }`
+    const uri = `hindsight://${encodeURIComponent(bankId)}/${encodeURIComponent(documentId)}`
+    const safeMetadata = Object.fromEntries(
+      Object.entries(toStringMetadata(input.metadata)).filter(
+        ([key]) =>
+          ![
+            'source',
+            'botId',
+            'scope',
+            'providerId',
+            'bankId',
+            'projectKey',
+            'worktreeId',
+            'runId',
+            'dispatchId',
+            'chatVisibility',
+            'isSharedChannel',
+            'externalWorkspaceId',
+            'externalChannelId',
+            'requesterId',
+            'isOwnerRequester'
+          ].includes(key)
+      )
+    )
+    return {
+      documentId,
+      uri,
+      payload: {
+        async: false,
+        operation_id: randomUUID(),
+        items: [
+          {
+            content: input.content,
+            context: buildScopeSourceContext(input.ctx),
+            document_id: documentId,
+            tags: [tag],
+            observation_scopes: [[tag]],
+            strategy: 'document',
+            ...(correctionTopic ? { update_mode: 'replace' as const } : {}),
+            metadata: {
+              ...safeMetadata,
+              source: 'orca',
+              botId: input.ctx.botId,
+              ...(input.title ? { title: input.title } : {}),
+              ...(correctionTopic ? { correctionTopic, supersedes: topicSlug ?? '' } : {}),
+              ...(chat.kind !== 'fail-closed' ? { chatVisibility: chat.chatVisibility } : {})
+            }
+          }
+        ]
+      }
+    }
+  }
   const ownership = ownershipForRetain(input.ctx, ownershipOptions.providerId)
   const correctionTags = topicSlug ? ['correction', `correction:${topicSlug}`] : []
   const tags = ownership

@@ -11,8 +11,30 @@
  *   moves the document's observations into the project scope.
  */
 import type { HostTrustedContextFieldMap } from './host-trusted-context.js'
+import { createHash } from 'node:crypto'
+import {
+  MEMORY_CHAT_VISIBILITIES,
+  MEMORY_SCOPE_PERMISSIONS,
+  type MemoryChatVisibility,
+  type MemoryScopePermissions
+} from './contracts/memory-providers/memory-provider-schemas.js'
 
 export const EXPERIENCE_WIP_TAG = 'wip'
+
+/**
+ * Impossible tag used for fail-closed chat contexts. It is never produced by a
+ * valid read or write; any memory carrying it (or without a verified chat tag)
+ * is dropped by the defensive visibility post-filter.
+ */
+export const CHAT_ISOLATION_DENIED_TAG = '__orca-chat-isolation-denied__'
+
+export class ChatIsolationError extends Error {
+  readonly code = 'CHAT_ISOLATION_DENIED'
+  constructor(message: string) {
+    super(message)
+    this.name = 'ChatIsolationError'
+  }
+}
 
 export type MemoryIsolationContext = {
   projectKey?: string
@@ -21,6 +43,14 @@ export type MemoryIsolationContext = {
   dispatchId?: string
   isMainWorktree?: boolean
   branch?: string
+  /** Trusted host chat visibility (read-only; never client supplied). */
+  chatVisibility?: MemoryChatVisibility
+  isSharedChannel?: boolean
+  externalWorkspaceId?: string
+  externalChannelId?: string
+  requesterId?: string
+  isOwnerRequester?: boolean
+  permissions?: MemoryScopePermissions
 }
 
 export type DevIsolation = {
@@ -61,6 +91,140 @@ export type MemoryReadFilter = {
   dev: boolean
   projectKey?: string
   batchTagLabel?: string
+  /** Restricted chat tag: only memories carrying exactly this tag are visible. */
+  isolationTag?: string
+  /** Fail-closed marker: nothing is visible through this filter. */
+  denyAll?: boolean
+}
+
+export type RestrictedChatIsolation = {
+  kind: 'shared-channel' | 'non-owner'
+  chatVisibility: 'shared-channel' | 'non-owner'
+  isolationTag: string
+  permissions?: MemoryScopePermissions
+  canRead: boolean
+  canWrite: boolean
+}
+
+export type FailClosedChatIsolation = {
+  kind: 'fail-closed'
+  reason: string
+}
+
+export type ChatIsolationDecision =
+  | { kind: 'baseline' }
+  | FailClosedChatIsolation
+  | RestrictedChatIsolation
+
+function trimmedIdentity(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/** Deterministic isolation tag for a verified shared channel. */
+export function sharedChannelIsolationTag(
+  externalWorkspaceId: string,
+  externalChannelId: string
+): string {
+  const digest = createHash('sha256')
+    .update(`${externalWorkspaceId}\0${externalChannelId}`)
+    .digest('hex')
+    .slice(0, 24)
+  return `shared-ch:${digest}`
+}
+
+/** Deterministic isolation tag for a verified non-owner direct chat. */
+export function nonOwnerIsolationTag(
+  externalWorkspaceId: string,
+  externalChannelId: string,
+  requesterId: string
+): string {
+  const digest = createHash('sha256')
+    .update(`${externalWorkspaceId}\0${externalChannelId}\0${requesterId}`)
+    .digest('hex')
+    .slice(0, 24)
+  return `nonowner:${digest}`
+}
+
+function normalizeChatVisibility(value: unknown): MemoryChatVisibility | 'invalid' | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (
+    typeof value === 'string' &&
+    (MEMORY_CHAT_VISIBILITIES as readonly string[]).includes(value)
+  ) {
+    return value as MemoryChatVisibility
+  }
+  return 'invalid'
+}
+
+/**
+ * Resolve the fail-closed chat isolation decision from trusted host fields.
+ *
+ * - private-home (or no chat fields at all and botPrivate !== 'none'): keep the
+ *   existing shared-baseline + per-worktree isolation behavior unchanged.
+ * - verified shared-channel / non-owner: only a deterministic channel /
+ *   requester tag, with reads/writes bounded by `sessionScratch`.
+ * - unknown, missing identity fields, invalid visibility or sessionScratch
+ *   'none': fail closed.
+ */
+export function resolveChatIsolation(ctx: MemoryIsolationContext): ChatIsolationDecision {
+  const visibility = normalizeChatVisibility(ctx.chatVisibility)
+  const botPrivate = ctx.permissions?.botPrivate
+  if (visibility === 'private-home') {
+    return { kind: 'baseline' }
+  }
+  if (visibility === undefined && botPrivate !== 'none') {
+    return { kind: 'baseline' }
+  }
+  if (visibility === 'unknown' || visibility === 'invalid' || visibility === undefined) {
+    return { kind: 'fail-closed', reason: 'Chat visibility is unknown or unset' }
+  }
+  const workspaceId = trimmedIdentity(ctx.externalWorkspaceId)
+  const channelId = trimmedIdentity(ctx.externalChannelId)
+  const requesterId = trimmedIdentity(ctx.requesterId)
+  if (!workspaceId || !channelId || !requesterId) {
+    return {
+      kind: 'fail-closed',
+      reason: 'Verified chat identity (workspace, channel, requester) is incomplete'
+    }
+  }
+  const sessionScratch = ctx.permissions?.sessionScratch ?? 'none'
+  if (sessionScratch === 'none') {
+    return { kind: 'fail-closed', reason: 'sessionScratch permission is none' }
+  }
+  if (visibility === 'shared-channel') {
+    if (ctx.isSharedChannel !== true || ctx.isOwnerRequester === undefined) {
+      return { kind: 'fail-closed', reason: 'Shared-channel identity is not verified' }
+    }
+    return {
+      kind: 'shared-channel',
+      chatVisibility: 'shared-channel',
+      isolationTag: sharedChannelIsolationTag(workspaceId, channelId),
+      ...(ctx.permissions !== undefined ? { permissions: ctx.permissions } : {}),
+      canRead: sessionScratch === 'ro' || sessionScratch === 'rw',
+      canWrite: sessionScratch === 'rw'
+    }
+  }
+  if (ctx.isSharedChannel === true || ctx.isOwnerRequester !== false) {
+    return { kind: 'fail-closed', reason: 'Non-owner identity is not verified' }
+  }
+  return {
+    kind: 'non-owner',
+    chatVisibility: 'non-owner',
+    isolationTag: nonOwnerIsolationTag(workspaceId, channelId, requesterId),
+    ...(ctx.permissions !== undefined ? { permissions: ctx.permissions } : {}),
+    canRead: sessionScratch === 'ro' || sessionScratch === 'rw',
+    canWrite: sessionScratch === 'rw'
+  }
+}
+
+export function isRestrictedChatContext(ctx: MemoryIsolationContext): boolean {
+  return resolveChatIsolation(ctx).kind !== 'baseline'
 }
 
 export function projectTagFor(projectKey: string | undefined): string | undefined {
@@ -144,6 +308,13 @@ export function isolationRetainTags(
   ctx: MemoryIsolationContext,
   extraTags: readonly string[] = []
 ): string[] {
+  const chat = resolveChatIsolation(ctx)
+  if (chat.kind === 'shared-channel' || chat.kind === 'non-owner') {
+    return [chat.isolationTag]
+  }
+  if (chat.kind === 'fail-closed') {
+    return [CHAT_ISOLATION_DENIED_TAG]
+  }
   const iso = resolveIsolation(ctx)
   if (iso.kind === 'baseline') {
     return baselineRetainTags(ctx, extraTags)
@@ -168,6 +339,13 @@ export function isolationRetainTags(
 
 /** Observation scopes for writes: dev keeps observations inside its batch. */
 export function isolationObservationScopes(ctx: MemoryIsolationContext): string[][] {
+  const chat = resolveChatIsolation(ctx)
+  if (chat.kind === 'shared-channel' || chat.kind === 'non-owner') {
+    return [[chat.isolationTag]]
+  }
+  if (chat.kind === 'fail-closed') {
+    return [[CHAT_ISOLATION_DENIED_TAG]]
+  }
   const iso = resolveIsolation(ctx)
   if (iso.kind === 'dev') {
     return [[iso.batchTag]]
@@ -202,6 +380,24 @@ function baselineTagGroup(): MemoryTagGroup {
  * `tag_groups`, always combined with the defensive post-filter.
  */
 export function buildReadFilter(ctx: MemoryIsolationContext): MemoryReadFilter {
+  const chat = resolveChatIsolation(ctx)
+  if (chat.kind === 'shared-channel' || chat.kind === 'non-owner') {
+    return {
+      tags: [chat.isolationTag],
+      tags_match: 'any_strict',
+      dev: false,
+      isolationTag: chat.isolationTag
+    }
+  }
+  if (chat.kind === 'fail-closed') {
+    return {
+      tags: [CHAT_ISOLATION_DENIED_TAG],
+      tags_match: 'any_strict',
+      dev: false,
+      isolationTag: CHAT_ISOLATION_DENIED_TAG,
+      denyAll: true
+    }
+  }
   const iso = resolveIsolation(ctx)
   if (iso.kind === 'dev') {
     if (iso.projectTag) {
@@ -291,9 +487,15 @@ export function readFilterFallbackPayload(filter: MemoryReadFilter): {
  */
 export function isVisibleToIsolation(
   tags: readonly string[] | undefined,
-  filter?: Pick<MemoryReadFilter, 'batchTag' | 'dev'>
+  filter?: Pick<MemoryReadFilter, 'batchTag' | 'dev' | 'isolationTag' | 'denyAll'>
 ): boolean {
   const list = tags ?? []
+  if (filter?.denyAll) {
+    return false
+  }
+  if (filter?.isolationTag !== undefined) {
+    return list.includes(filter.isolationTag) && !list.includes(EXPERIENCE_WIP_TAG)
+  }
   if (!list.includes(EXPERIENCE_WIP_TAG)) {
     return true
   }
@@ -305,7 +507,7 @@ export function isVisibleToIsolation(
 
 export function filterVisibleByTags<T extends { tags?: string[] }>(
   items: readonly T[],
-  filter: Pick<MemoryReadFilter, 'batchTag' | 'dev'>
+  filter: Pick<MemoryReadFilter, 'batchTag' | 'dev' | 'isolationTag' | 'denyAll'>
 ): T[] {
   return items.filter((item) => isVisibleToIsolation(item.tags, filter))
 }
@@ -364,12 +566,75 @@ export function isolationContextFromRawScope(
   const dispatchId = readString('dispatchId')
   const branch = readString('branch')
   const isMainWorktree = readBoolean('isMainWorktree')
+  const rawChatVisibility =
+    fields.chatVisibility !== undefined ? rawScope[fields.chatVisibility] : undefined
+  const chatVisibility = normalizeChatVisibility(rawChatVisibility)
+  const isSharedChannel = readBoolean('isSharedChannel')
+  const externalWorkspaceId = readString('externalWorkspaceId')
+  const externalChannelId = readString('externalChannelId')
+  const requesterId = readString('requesterId')
+  const isOwnerRequester = readBoolean('isOwnerRequester')
+  let permissions: MemoryScopePermissions | undefined
+  if (fields.permissions !== undefined && rawScope[fields.permissions] !== undefined) {
+    const rawPermissions = rawScope[fields.permissions]
+    if (
+      typeof rawPermissions === 'object' &&
+      rawPermissions !== null &&
+      !Array.isArray(rawPermissions)
+    ) {
+      const record = rawPermissions as Record<string, unknown>
+      const permissionValue = (key: string): 'rw' | 'ro' | 'none' | undefined => {
+        const value = record[key]
+        return typeof value === 'string' &&
+          (MEMORY_SCOPE_PERMISSIONS as readonly string[]).includes(value)
+          ? (value as 'rw' | 'ro' | 'none')
+          : undefined
+      }
+      const botPrivate = permissionValue('botPrivate')
+      const botProject = permissionValue('botProject')
+      const projectShared = permissionValue('projectShared')
+      const sessionScratch = permissionValue('sessionScratch')
+      if (
+        botPrivate !== undefined &&
+        botProject !== undefined &&
+        projectShared !== undefined &&
+        sessionScratch !== undefined
+      ) {
+        permissions = { botPrivate, botProject, projectShared, sessionScratch }
+      } else {
+        permissions = {
+          botPrivate: 'none',
+          botProject: 'none',
+          projectShared: 'none',
+          sessionScratch: 'none'
+        }
+      }
+    } else {
+      permissions = {
+        botPrivate: 'none',
+        botProject: 'none',
+        projectShared: 'none',
+        sessionScratch: 'none'
+      }
+    }
+  }
   return {
     ...(projectKey !== undefined ? { projectKey } : {}),
     ...(worktreeId !== undefined ? { worktreeId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     ...(dispatchId !== undefined ? { dispatchId } : {}),
     ...(branch !== undefined ? { branch } : {}),
-    ...(isMainWorktree !== undefined ? { isMainWorktree } : {})
+    ...(isMainWorktree !== undefined ? { isMainWorktree } : {}),
+    ...(chatVisibility !== undefined && chatVisibility !== 'invalid'
+      ? { chatVisibility }
+      : chatVisibility === 'invalid'
+        ? { chatVisibility: 'unknown' as const }
+        : {}),
+    ...(isSharedChannel !== undefined ? { isSharedChannel } : {}),
+    ...(externalWorkspaceId !== undefined ? { externalWorkspaceId } : {}),
+    ...(externalChannelId !== undefined ? { externalChannelId } : {}),
+    ...(requesterId !== undefined ? { requesterId } : {}),
+    ...(isOwnerRequester !== undefined ? { isOwnerRequester } : {}),
+    ...(permissions !== undefined ? { permissions } : {})
   }
 }

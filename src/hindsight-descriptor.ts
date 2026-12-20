@@ -10,6 +10,7 @@ export const HINDSIGHT_CAPABILITIES: MemoryProviderCapabilities = {
   deepReflect: true,
   managedPages: true,
   nativeAclIsolation: false,
+  sharedChannelIsolation: true,
   degradedFallback: true
 }
 

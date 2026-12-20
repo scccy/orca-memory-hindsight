@@ -19,6 +19,17 @@ export type MemorySessionRole = (typeof MEMORY_SESSION_ROLES)[number]
 export const MEMORY_AUTO_INJECT_MODES = ['auto', 'manual', 'deep'] as const
 export type MemoryAutoInjectMode = (typeof MEMORY_AUTO_INJECT_MODES)[number]
 
+export const MEMORY_CHAT_VISIBILITIES = [
+  'private-home',
+  'shared-channel',
+  'non-owner',
+  'unknown'
+] as const
+export const MemoryChatVisibilitySchema = lazyZodSchema(() =>
+  z.enum(MEMORY_CHAT_VISIBILITIES)
+)
+export type MemoryChatVisibility = (typeof MEMORY_CHAT_VISIBILITIES)[number]
+
 export const MEMORY_PROVIDER_CONFIG_FIELD_TYPES = ['string', 'url', 'boolean', 'select'] as const
 export type MemoryProviderConfigFieldType = (typeof MEMORY_PROVIDER_CONFIG_FIELD_TYPES)[number]
 
@@ -48,6 +59,12 @@ export const MemoryScopeContextSchema = lazyZodSchema(() =>
     sessionId: z.string().min(1),
     lineageRootId: z.string().min(1),
     sessionRole: z.enum(MEMORY_SESSION_ROLES),
+    chatVisibility: MemoryChatVisibilitySchema.optional(),
+    isSharedChannel: z.boolean().optional(),
+    externalWorkspaceId: z.string().min(1).optional(),
+    externalChannelId: z.string().min(1).optional(),
+    requesterId: z.string().min(1).optional(),
+    isOwnerRequester: z.boolean().optional(),
     permissions: MemoryScopePermissionsSchema
   })
 )
@@ -102,6 +119,7 @@ export const MemoryProviderCapabilitiesSchema = lazyZodSchema(() =>
     deepReflect: z.boolean().optional(),
     managedPages: z.boolean().optional(),
     nativeAclIsolation: z.boolean().optional(),
+    sharedChannelIsolation: z.boolean().optional(),
     degradedFallback: z.boolean().optional()
   })
 )
