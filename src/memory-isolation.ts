@@ -175,8 +175,11 @@ function normalizeChatVisibility(value: unknown): MemoryChatVisibility | 'invali
 export function resolveChatIsolation(ctx: MemoryIsolationContext): ChatIsolationDecision {
   const visibility = normalizeChatVisibility(ctx.chatVisibility)
   const botPrivate = ctx.permissions?.botPrivate
-  if (visibility === 'private-home') {
+  if (visibility === 'private-home' && botPrivate !== 'none') {
     return { kind: 'baseline' }
+  }
+  if (visibility === 'private-home') {
+    return { kind: 'fail-closed', reason: 'botPrivate permission is none' }
   }
   if (visibility === undefined && botPrivate !== 'none') {
     return { kind: 'baseline' }

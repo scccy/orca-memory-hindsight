@@ -116,12 +116,21 @@ export async function runBeforeTurnFallbackChain(params: {
   let primaryFailed = false
   let degradedState: { degraded: boolean; reason?: string } = { degraded: false }
 
+  // Restricted chats may only touch their scoped session scratch tag, while
+  // Hindsight knowledge pages are bank-wide owner content. Skip the pages step
+  // entirely so we never issue a network request that could only return
+  // out-of-scope data, and keep the timeout budget for reflect/recall.
+  const restrictedChat = filter.isolationTag !== undefined || filter.denyAll === true
   const order: BeforeTurnStrategy[] =
     params.mode === 'pages'
-      ? ['pages', 'recall']
+      ? restrictedChat
+        ? ['recall']
+        : ['pages', 'recall']
       : params.mode === 'recall'
         ? ['recall']
-        : ['reflect', 'pages', 'recall']
+        : restrictedChat
+          ? ['reflect', 'recall']
+          : ['reflect', 'pages', 'recall']
 
   for (let i = 0; i < order.length; i++) {
     const rem = remainingMs()

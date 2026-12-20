@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MockHindsightServer } from './__fixtures__/mock-hindsight-server.js'
 import {
   CHAT_ISOLATION_DENIED_TAG,
@@ -14,7 +14,9 @@ import {
   isolationRetainTags,
   nonOwnerIsolationTag,
   resolveChatIsolation,
+  runBeforeTurnFallbackChain,
   sharedChannelIsolationTag,
+  type HindsightHttpClient,
   type MemoryChatVisibility,
   type MemoryScopeContext,
   type MemoryScopePermissions
@@ -593,6 +595,91 @@ describe('shared-channel and non-owner memory isolation', () => {
       expect(server.requests.length).toBe(requestsBefore)
       expect(server.banks.get(BANK)?.memories.length ?? 0).toBe(memoriesBefore)
     }
+  })
+
+  it('fails closed for private-home when the host sets botPrivate none', async () => {
+    const ctx = sharedChannelScope({
+      chatVisibility: 'private-home',
+      permissions: restrictedPermissions('rw')
+    })
+    expect(resolveChatIsolation(ctx).kind).toBe('fail-closed')
+    expect(isolationRetainTags(ctx)).toEqual([CHAT_ISOLATION_DENIED_TAG])
+    expect(isolationObservationScopes(ctx)).toEqual([[CHAT_ISOLATION_DENIED_TAG]])
+    expect(buildReadFilter(ctx).denyAll).toBe(true)
+
+    const provider = makeProvider()
+    await ensureBank(provider)
+    const requestsBefore = server.requests.length
+    const memoriesBefore = server.banks.get(BANK)?.memories.length ?? 0
+
+    expect(await provider.beforeTurn({ ctx, userText: 'anything', timeoutMs: 500 })).toBeNull()
+    expect(await provider.recall({ ctx, query: 'anything' })).toEqual({ items: [] })
+    await provider.afterTurn({
+      ctx,
+      turnId: 't-private-home-none',
+      messages: [{ role: 'user', text: 'must not write' }],
+      outcome: 'completed'
+    })
+    await expect(provider.write({ ctx, content: 'must not write' })).rejects.toBeInstanceOf(
+      ChatIsolationError
+    )
+    expect(server.requests.length).toBe(requestsBefore)
+    expect(server.banks.get(BANK)?.memories.length ?? 0).toBe(memoriesBefore)
+  })
+
+  it('skips bank-wide pages in the fallback chain for restricted chat filters', async () => {
+    const filter = buildReadFilter(sharedChannelScope())
+    const tag = sharedChannelIsolationTag('T1', 'C1')
+    let reflectText: string | null = 'restricted reflect'
+    const searchPages = vi.fn(async () => {
+      throw new Error('pages must not be queried in restricted chats')
+    })
+    const reflect = vi.fn(async () => ({
+      text: reflectText,
+      based_on: { memories: [] }
+    }))
+    const recall = vi.fn(async () => ({
+      results: [{ text: 'shared channel memory', tags: [tag] }]
+    }))
+    const client = { searchPages, reflect, recall } as unknown as HindsightHttpClient
+
+    const reflectOutcome = await runBeforeTurnFallbackChain({
+      client,
+      bankId: BANK,
+      filter,
+      userText: 'hello',
+      mode: 'auto',
+      defaultTimeoutMs: 500
+    })
+    expect(reflectOutcome.result?.strategyUsed).toBe('reflect')
+    expect(searchPages).not.toHaveBeenCalled()
+    expect(reflect).toHaveBeenCalledTimes(1)
+
+    // When reflect yields no text, the chain goes straight to recall.
+    reflectText = null
+    const recallOutcome = await runBeforeTurnFallbackChain({
+      client,
+      bankId: BANK,
+      filter,
+      userText: 'hello',
+      mode: 'auto',
+      defaultTimeoutMs: 500
+    })
+    expect(recallOutcome.result?.strategyUsed).toBe('recall')
+    expect(recall).toHaveBeenCalledTimes(1)
+    expect(searchPages).not.toHaveBeenCalled()
+
+    // Pages mode also bypasses pages and uses recall only in restricted chats.
+    const pagesOutcome = await runBeforeTurnFallbackChain({
+      client,
+      bankId: BANK,
+      filter,
+      userText: 'hello',
+      mode: 'pages',
+      defaultTimeoutMs: 500
+    })
+    expect(pagesOutcome.result?.strategyUsed).toBe('recall')
+    expect(searchPages).not.toHaveBeenCalled()
   })
 
   it('honors sessionScratch ro: reads allowed, writes rejected, no afterTurn persistence', async () => {
