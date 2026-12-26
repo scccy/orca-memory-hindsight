@@ -1,8 +1,8 @@
 import {
   MEMORY_CHAT_VISIBILITIES,
-  type MemoryChatVisibility,
-  type MemoryScopePermissions
-} from './contracts/memory-providers/memory-provider-schemas.js'
+  MEMORY_SCOPE_PERMISSIONS
+} from './contracts/memory-providers/memory-scope-values.js'
+import type { MemoryChatVisibility, MemoryScopePermissions } from './memory-provider-spi.js'
 
 /**
  * Draft assumptions for S08 host/plugin handoff.
@@ -22,8 +22,7 @@ export type AcceptanceMode = (typeof ACCEPTANCE_MODES)[number]
 export const HOST_CALLER_KINDS = ['worker', 'bot', 'user'] as const
 export type HostCallerKind = (typeof HOST_CALLER_KINDS)[number]
 
-const MEMORY_SCOPE_PERMISSION_VALUES = ['rw', 'ro', 'none'] as const
-type MemoryScopePermission = (typeof MEMORY_SCOPE_PERMISSION_VALUES)[number]
+type MemoryScopePermission = (typeof MEMORY_SCOPE_PERMISSIONS)[number]
 
 export type HostCaller = {
   kind: HostCallerKind
@@ -181,7 +180,7 @@ function isMemoryChatVisibility(value: unknown): value is MemoryChatVisibility {
 function isMemoryScopePermission(value: unknown): value is MemoryScopePermission {
   return (
     typeof value === 'string' &&
-    (MEMORY_SCOPE_PERMISSION_VALUES as readonly string[]).includes(value)
+    (MEMORY_SCOPE_PERMISSIONS as readonly string[]).includes(value)
   )
 }
 
@@ -223,7 +222,7 @@ function readMemoryScopePermission(
     issues,
     [...path, key],
     typeof value === 'string'
-      ? `Invalid option: expected one of ${optionList(MEMORY_SCOPE_PERMISSION_VALUES)}`
+      ? `Invalid option: expected one of ${optionList(MEMORY_SCOPE_PERMISSIONS)}`
       : `Invalid input: expected string, received ${receivedType(value)}`
   )
   return undefined

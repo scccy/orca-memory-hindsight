@@ -11,7 +11,6 @@ import {
   HindsightExperienceAcceptance,
   type ExperienceModeSwitchPolicy
 } from './experience-acceptance.js'
-import { syncCodingBankTemplateBestEffort } from './coding-bank-template.js'
 import {
   ExperienceMcpHttpServer,
   type ExperienceMcpRelayOptions,
@@ -233,8 +232,11 @@ export class HindsightMemoryProvider implements MemoryProvider {
     return resolveEffectiveBankId(botId, this.effectiveBotConfig(auth))
   }
 
-  private extractionModeFor(auth?: { adminConfig?: MemoryProviderConfigRecord }): unknown {
-    return auth?.adminConfig?.extractionMode ?? this.defaultAdminConfig.extractionMode
+  private templateOptions(auth?: MemoryProviderResolvedAuth) {
+    return {
+      syncTemplate: (auth?.botConfig ?? this.botConfig).syncCodingTemplate === true,
+      extractionMode: auth?.adminConfig?.extractionMode ?? this.defaultAdminConfig.extractionMode
+    }
   }
 
   private assertScopeAccess(
@@ -325,9 +327,6 @@ export class HindsightMemoryProvider implements MemoryProvider {
       input.timeoutMs ??
       parseTimeoutMs(input.auth?.adminConfig?.reflectTimeoutMs, this.defaultReflectTimeoutMs)
     const client = this.clientForCall(input.auth, botKey)
-    if (chat.kind === 'baseline') {
-      await syncCodingBankTemplateBestEffort(client, bankId, this.extractionModeFor(input.auth))
-    }
 
     const outcome = await runBeforeTurnFallbackChain({
       client,
@@ -349,9 +348,12 @@ export class HindsightMemoryProvider implements MemoryProvider {
     }
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
-    await this.outbox.stageAndFlush(this.clientForCall(input.auth, botKey), bankId, input, {
-      extractionMode: this.extractionModeFor(input.auth)
-    })
+    await this.outbox.stageAndFlush(
+      this.clientForCall(input.auth, botKey),
+      bankId,
+      input,
+      chat.kind === 'baseline' ? this.templateOptions(input.auth) : {}
+    )
   }
 
   async flushOutbox(input: {
@@ -360,11 +362,13 @@ export class HindsightMemoryProvider implements MemoryProvider {
   }): Promise<void> {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
+    const options = this.templateOptions(input.auth)
     await this.outbox.flushPending(
       this.clientForCall(input.auth, botKey),
       bankId,
       input.ctx.botId,
-      this.extractionModeFor(input.auth)
+      options.extractionMode,
+      options.syncTemplate
     )
   }
 
@@ -431,11 +435,11 @@ export class HindsightMemoryProvider implements MemoryProvider {
     const bankId = this.effectiveBankId(input.ctx.botId, input.auth)
     const botKey = this.assertScopeAccess(bankId, 'write', input.auth, input.ctx.botId)
     const client = this.clientForCall(input.auth, botKey)
-    await client.ensureMemoryBank(bankId, `Orca Bot ${input.ctx.botId}`, {
-      extractionMode: this.extractionModeFor(input.auth)
-    })
+    const options = chat.kind === 'baseline' ? this.templateOptions(input.auth) : {}
+    await client.ensureMemoryBank(bankId, `Orca Bot ${input.ctx.botId}`, options)
     const { documentId, uri, payload } = buildWriteRetain(bankId, input, {
-      providerId: this.providerId
+      providerId: this.providerId,
+      ...options
     })
     await client.retain(bankId, payload)
     return { ok: true, id: documentId, uri }

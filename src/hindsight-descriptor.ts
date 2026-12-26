@@ -95,7 +95,16 @@ export const HINDSIGHT_PROVIDER_DESCRIPTOR: MemoryProviderDescriptor = {
         { value: 'recall', label: 'Direct Recall' },
         { value: 'off', label: 'Off' }
       ],
-      defaultValue: 'auto',
+      defaultValue: 'recall',
+      required: false
+    },
+    {
+      key: 'syncCodingTemplate',
+      label: 'Sync coding template',
+      type: 'boolean',
+      description:
+        'Apply coding missions and extraction strategies to the selected bank on setup and writes, even if the bank already exists.',
+      defaultValue: false,
       required: false
     }
   ]

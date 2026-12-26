@@ -170,7 +170,8 @@ export class HindsightTurnOutbox {
     client: HindsightHttpClient,
     bankId: string,
     fallbackBotId?: string,
-    extractionMode?: unknown
+    extractionMode?: unknown,
+    syncTemplate = false
   ): Promise<void> {
     await this.ensureLoaded()
     const bankKey = JSON.stringify([client.endpoint, bankId])
@@ -193,7 +194,10 @@ export class HindsightTurnOutbox {
             break
           }
           const botLabel = queues[0].botId || fallbackBotId || bankId
-          await client.ensureMemoryBank(bankId, `Orca Bot ${botLabel}`, { extractionMode })
+          await client.ensureMemoryBank(bankId, `Orca Bot ${botLabel}`, {
+            extractionMode,
+            syncTemplate
+          })
           for (const queue of queues) {
             for (const [turnId, entry] of queue.turns) {
               await client.retain(bankId, entry.payload)
@@ -219,7 +223,7 @@ export class HindsightTurnOutbox {
     client: HindsightHttpClient,
     bankId: string,
     input: HindsightAfterTurnInput,
-    options: { extractionMode?: unknown } = {}
+    options: { extractionMode?: unknown; syncTemplate?: boolean } = {}
   ): Promise<void> {
     await this.ensureLoaded()
     const session = JSON.stringify([
@@ -248,15 +252,11 @@ export class HindsightTurnOutbox {
         queue.turns.set(input.turnId, {
           turnId: input.turnId,
           botId: input.ctx.botId,
-          payload: buildAfterTurnRetain(
-            input,
-            content,
-            input.auth?.adminConfig?.extractionMode,
-            {
-              bankId,
-              ...(this.providerId !== undefined ? { providerId: this.providerId } : {})
-            }
-          )
+          payload: buildAfterTurnRetain(input, content, {
+            bankId,
+            providerId: this.providerId,
+            syncTemplate: options.syncTemplate
+          })
         })
       }
       await this.persist()
@@ -265,7 +265,8 @@ export class HindsightTurnOutbox {
       client,
       bankId,
       input.ctx.botId,
-      options.extractionMode ?? input.auth?.adminConfig?.extractionMode
+      options.extractionMode ?? input.auth?.adminConfig?.extractionMode,
+      options.syncTemplate
     )
   }
 }

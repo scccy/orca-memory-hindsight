@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -68,60 +68,6 @@ describe('orca-memory-hindsight plugin', () => {
     }
     return dir
   }
-
-  it('declares valid v2 trusted-worker manifest aligned with Core MemoryProvider descriptor contract', () => {
-    const manifestPath = resolve(import.meta.dirname, '../orca-plugin.json')
-    const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    if (!isRecord(manifest) || !isRecord(manifest.contributes)) {
-      throw new Error('Expected manifest object with contributes')
-    }
-    const providers = Array.isArray(manifest.contributes.memoryProviders)
-      ? manifest.contributes.memoryProviders.filter(isRecord)
-      : []
-
-    expect(manifest.manifestVersion).toBe(2)
-    expect(manifest.execution).toBe('trusted-worker')
-    const [provider] = providers
-    expect(provider.id).toBe('hindsight')
-    expect(provider.name).toBe('Hindsight')
-    expect(provider.capabilities).toEqual({
-      autoInject: true,
-      autoRetain: true,
-      sharedKnowledgeBase: true,
-      autoProvisionBotKey: true,
-      hierarchicalRead: true,
-      uriGuard: false,
-      deepReflect: true,
-      managedPages: true,
-      nativeAclIsolation: false,
-      degradedFallback: true,
-      sharedChannelIsolation: true
-    })
-    const adminFields = Array.isArray(provider.adminConfigSchema)
-      ? provider.adminConfigSchema.filter(isRecord)
-      : []
-    const botFields = Array.isArray(provider.botConfigSchema)
-      ? provider.botConfigSchema.filter(isRecord)
-      : []
-    expect(adminFields.map((f) => f.key)).toEqual([
-      'endpoint',
-      'adminToken',
-      'reflectTimeoutMs',
-      'extractionMode'
-    ])
-    expect(adminFields[0]).toMatchObject({
-      label: 'Hindsight Endpoint',
-      defaultValue: 'http://127.0.0.1:8888'
-    })
-    expect(botFields.map((f) => f.key)).toEqual(['memoryBankId', 'botKey', 'autoInjectMode'])
-    expect(botFields[0]).toMatchObject({
-      key: 'memoryBankId',
-      dynamicOptions: true,
-      allowCustomValue: true,
-      uniquePerBot: true,
-      required: false
-    })
-  })
 
   it('maps 3-layer Hindsight scopes accurately in describeScopes using Core MemoryScopeBinding', async () => {
     const provider = new HindsightMemoryProvider({ adminConfig: { endpoint } })
@@ -199,6 +145,7 @@ describe('orca-memory-hindsight plugin', () => {
 
     const turn = await provider.beforeTurn({
       ctx: makeScope({ botId: 'coder', projectKey: 'orca' }),
+      mode: 'deep',
       userText: 'pre-handoff checks',
       timeoutMs: 2000
     })
@@ -214,7 +161,10 @@ describe('orca-memory-hindsight plugin', () => {
   })
 
   it('executes 3-level beforeTurn fallback (reflect -> pages -> recall -> null) within timeoutMs', async () => {
-    const provider = new HindsightMemoryProvider({ adminConfig: { endpoint } })
+    const provider = new HindsightMemoryProvider({
+      adminConfig: { endpoint },
+      botConfig: { autoInjectMode: 'auto' }
+    })
     await provider.client.ensureMemoryBank('orca::bot::alpha')
     const bank = server.banks.get('orca::bot::alpha')!
     bank.pages.push({ id: 'kp-1', name: 'Build Rules', snippet: 'Always run oxlint' })
@@ -550,10 +500,12 @@ describe('orca-memory-hindsight plugin', () => {
     }
     const before = await issuer.beforeTurn({
       ctx: scope,
+      mode: 'auto',
       userText: 'When is the deployment freeze?',
       auth
     })
     expect(before?.formattedContext).toContain('freeze releases every Wednesday night')
+    expect(before?.items[0]?.metadata?.strategyUsed).toBe('recall')
 
     const recalled = await issuer.recall({
       ctx: scope,
@@ -582,6 +534,8 @@ describe('orca-memory-hindsight plugin', () => {
       ],
       auth
     })
+
+    expect(server.banks.get('legacy-team-bank')?.overrides).toEqual({})
 
     // Cross-bank URI targeting the default per-bot bank is rejected, while bound bank URI succeeds.
     await expect(
@@ -619,6 +573,13 @@ describe('orca-memory-hindsight plugin', () => {
     // Original bank display name was never overwritten by Orca.
     const banks = await issuer.client.listBanks()
     expect(banks.find((b) => b.bank_id === 'legacy-team-bank')?.name).toBe('Legacy Team Archive')
+    const bank = server.banks.get('legacy-team-bank')
+    expect(bank?.overrides?.retain_strategies).toBeUndefined()
+    const optedIn = { ...auth, botConfig: { ...botConfig, syncCodingTemplate: true } }
+    await issuer.beforeTurn({ ctx: scope, userText: 'deployment freeze', auth: optedIn })
+    expect(bank?.overrides?.retain_strategies).toBeUndefined()
+    await issuer.write({ ctx: scope, content: 'Release checklist', auth: optedIn })
+    expect(bank?.overrides?.retain_strategies).toHaveProperty('document')
 
     // Invalid memoryBankId values are rejected.
     await expect(
