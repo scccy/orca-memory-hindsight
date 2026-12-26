@@ -14,10 +14,9 @@ import type { HostTrustedContextFieldMap } from './host-trusted-context.js'
 import { createHash } from 'node:crypto'
 import {
   MEMORY_CHAT_VISIBILITIES,
-  MEMORY_SCOPE_PERMISSIONS,
-  type MemoryChatVisibility,
-  type MemoryScopePermissions
-} from './contracts/memory-providers/memory-provider-schemas.js'
+  MEMORY_SCOPE_PERMISSIONS
+} from './contracts/memory-providers/memory-scope-values.js'
+import type { MemoryChatVisibility, MemoryScopePermissions } from './memory-provider-spi.js'
 
 export const EXPERIENCE_WIP_TAG = 'wip'
 

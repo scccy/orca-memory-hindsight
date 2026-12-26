@@ -186,7 +186,10 @@ describe('S08 round 3 fixes', () => {
     it('imports the template once per endpoint/bank/mode and skips knowledge banks', async () => {
       const client = new HindsightHttpClient({ endpoint })
       const bankId = bankFor(TARGET_BOT)
-      await client.ensureMemoryBank(bankId, 'Main Bot', { extractionMode: 'verbose' })
+      await client.ensureMemoryBank(bankId, 'Main Bot', {
+        syncTemplate: true,
+        extractionMode: 'verbose'
+      })
       const importRequests = () =>
         server.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/import'))
       expect(importRequests()).toHaveLength(1)
@@ -200,11 +203,17 @@ describe('S08 round 3 fixes', () => {
       expect(server.banks.get(bankId)?.overrides?.retain_extraction_mode).toBe('verbose')
 
       // Same endpoint/bank/mode is deduped in-process.
-      await client.ensureMemoryBank(bankId, 'Main Bot', { extractionMode: 'verbose' })
+      await client.ensureMemoryBank(bankId, 'Main Bot', {
+        syncTemplate: true,
+        extractionMode: 'verbose'
+      })
       expect(importRequests()).toHaveLength(1)
 
       // A different extraction mode resyncs.
-      await client.ensureMemoryBank(bankId, 'Main Bot', { extractionMode: 'concise' })
+      await client.ensureMemoryBank(bankId, 'Main Bot', {
+        syncTemplate: true,
+        extractionMode: 'concise'
+      })
       expect(importRequests()).toHaveLength(2)
       const secondBank = (
         importRequests()[1]!.body as { bank: Record<string, unknown> }
@@ -228,6 +237,7 @@ describe('S08 round 3 fixes', () => {
       server.behavior.bankImportApiEnabled = false
       const client = new HindsightHttpClient({ endpoint })
       await client.ensureMemoryBank('fallback-bank', 'Fallback', {
+        syncTemplate: true,
         extractionMode: 'concise'
       })
       const patch = server.requests.find(
@@ -536,6 +546,7 @@ describe('S08 round 3 fixes', () => {
       })
       const ctx = mockHostV1ToMemoryScopeContext(trusted())
       const reflectTurn = await provider.beforeTurn({
+        mode: 'deep',
         ctx,
         userText: 'MARKER',
         timeoutMs: 2000
@@ -722,6 +733,7 @@ describe('S08 round 3 fixes', () => {
       expect(textA).not.toContain('ROGUE-WIP-MARKER')
 
       const reflectA = await provider.beforeTurn({
+        mode: 'deep',
         ctx: worktreeA,
         userText: 'MARKER',
         timeoutMs: 2000
@@ -739,6 +751,7 @@ describe('S08 round 3 fixes', () => {
       expect(textB).not.toContain('WORKTREE-A-DEV-MARKER')
       expect(textB).not.toContain('ROGUE-WIP-MARKER')
       const reflectB = await provider.beforeTurn({
+        mode: 'deep',
         ctx: worktreeB,
         userText: 'MARKER',
         timeoutMs: 2000
@@ -753,6 +766,7 @@ describe('S08 round 3 fixes', () => {
       expect(textMain).not.toContain('WORKTREE-B-DEV-MARKER')
       expect(textMain).not.toContain('ROGUE-WIP-MARKER')
       const reflectMain = await provider.beforeTurn({
+        mode: 'deep',
         ctx: mainWorktree,
         userText: 'MARKER',
         timeoutMs: 2000
@@ -768,6 +782,7 @@ describe('S08 round 3 fixes', () => {
       expect(textHome).not.toContain('WORKTREE-B-DEV-MARKER')
       expect(textHome).not.toContain('ROGUE-WIP-MARKER')
       const reflectHome = await provider.beforeTurn({
+        mode: 'deep',
         ctx: botHome,
         userText: 'MARKER',
         timeoutMs: 2000

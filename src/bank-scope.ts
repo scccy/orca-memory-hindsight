@@ -113,7 +113,10 @@ export async function provisionBotBankKey(params: {
       await params.client.ensureMemoryBank(
         bankId,
         `Orca Bot ${params.input.botName || params.input.botId}`,
-        { extractionMode: params.input.adminConfig?.extractionMode }
+        {
+          syncTemplate: existingConfig.syncCodingTemplate === true,
+          extractionMode: params.input.adminConfig?.extractionMode
+        }
       )
     } catch (error) {
       console.warn(

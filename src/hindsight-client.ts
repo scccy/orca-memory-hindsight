@@ -35,7 +35,7 @@ export type { HindsightClientOptions, RequestOptions }
 export type EnsureMemoryBankOptions = RequestOptions & {
   /** Extraction mode that drives the coding bank template when syncing. */
   extractionMode?: unknown
-  /** Set false to skip additive coding-bank template sync (default true). */
+  /** Only sync the coding template when explicitly enabled for this bank. */
   syncTemplate?: boolean
 }
 
@@ -72,7 +72,7 @@ export class HindsightHttpClient extends HindsightTransport {
     if (existing === null) {
       await this.requestJson('PUT', this.bankPath(bankId), name ? { name } : {}, opts)
     }
-    if (opts.syncTemplate !== false) {
+    if (opts.syncTemplate === true) {
       await syncCodingBankTemplateBestEffort(this, bankId, opts.extractionMode, opts)
     }
   }

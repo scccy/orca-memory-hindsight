@@ -1,17 +1,21 @@
 # orca-memory-hindsight
 
-The Hindsight plugin for [scccy/orca](https://github.com/scccy/orca). Each bot can use a private
-memory bank or bind to a specific existing bank. Shared project knowledge is linked read-only.
-The worker stages pending turns locally and retries failed writes.
+Choose **one** plugin folder for the Orca host that runs your bot. Both workers use direct
+recall by default and require a running Hindsight service.
 
-这是 scccy/orca 二开版的独立插件。安装后在「设置 → 记忆」配置 Hindsight 服务，再为每个 Bot
-选择记忆库。插件不会安装或启动 Hindsight 服务。
+| Orca host | Plugin folder | Supported scope |
+| --- | --- | --- |
+| [scccy/orca](https://github.com/scccy/orca) with `contributes.memoryProviders` | Repository root | Per-bot bank selection, project knowledge, worktree isolation, local retry queue |
+| Build with [stablyai/orca#74239](https://github.com/stablyai/orca/pull/74239) and `botMemoryProvider` | [upstream/](upstream/) | Owner's private Home Chat, one default bank per bot |
+
+二开版继续选择仓库根目录。在「设置 → 记忆」中设置服务地址，再为每个 Bot 选择记忆库。
+包含上游 PR #74239 的构建请选择 `upstream/` 子目录。两个入口都默认直接召回，均不会自动同步编码模板。
+插件不会安装或启动 Hindsight 服务。
 
 ## Install in the fork
 
 Use a build of **scccy/orca with the `contributes.memoryProviders` extension**. The standard
-Orca version number alone does not establish compatibility. The smaller private-chat worker API
-in [stablyai/orca#71248](https://github.com/stablyai/orca/pull/71248) uses a different contract.
+Orca version number alone does not establish compatibility.
 
 1. Start a Hindsight service accessible from the Orca host. The default URL is
    `http://127.0.0.1:8888`. On a remote host, loopback refers to that host.
@@ -36,7 +40,44 @@ can pin the source with `scccy/orca-memory-hindsight@<commit>`. The host loads `
 directly and resolves TypeScript-style relative imports. Neither an npm install nor a local
 build is required for the worker.
 
-## Provenance and compatibility
+### Injection and bank configuration
+
+- **Direct Recall** is the default when a bot has no saved injection strategy. A saved
+  **Auto** selection still tries Reflect, then Pages, then Recall. Choose Direct Recall
+  explicitly on older bots to switch. Manual mode skips automatic injection.
+- **Sync coding template** (`botConfig.syncCodingTemplate`) defaults to off for new and
+  existing banks. With it off, writes use the bank's own default extraction strategy.
+  Enable it for a bot to apply the template on provisioning and private writes. This can
+  add missions and update extraction strategies in the selected bank, including a bank
+  you bound by hand. Turning it off stops future syncs and leaves past changes in place.
+  Recall never applies the template.
+
+## Test the upstream private Home Chat adapter
+
+1. Use an Orca build containing [#74239](https://github.com/stablyai/orca/pull/74239).
+   In **Settings → Plugins → Development folders**, select only the [upstream/](upstream/)
+   directory and approve the trusted worker. Both files in that folder are required.
+2. Set the Hindsight endpoint in plugin settings. The default is `http://127.0.0.1:8888`
+   on the worker host. Remote endpoints require HTTPS. The worker reads an optional
+   `adminToken` from `orca.secrets` only. This adapter has no token entry UI.
+3. As the bot owner, select `local.memory-hindsight` in **Settings → Bots → Soul and
+   memory → Memory plugin**. In an unshared desktop Home Chat, send a synthetic note,
+   let the turn finish, then ask about it once Hindsight finishes indexing.
+
+Orca dispatches `memory.turn` to the registered worker. It passes the bot ID and the
+owner's opening text. The worker sends that text to Hindsight, using direct recall with
+a 1.2 s HTTP budget within the host's 1.5 s limit and async retain with a 4.5 s budget.
+Host cancellation also aborts the request. Recall is scoped to `scope:private` and excludes
+`wip`. The adapter skips shared, non-owner and unverified chats on scope-aware builds
+such as [#75021](https://github.com/stablyai/orca/pull/75021).
+
+The bank is `orca::bot::<botId>`. The proposed API supplies no turn ID, so the adapter
+derives a stable [document ID](https://hindsight.ai/oss/developer/api/retain#document_id)
+from the bot ID and exact opening text. Repeated identical messages for the same bot
+replace one document. The adapter does not start the fork's MCP relay, sync templates,
+or run a local retry queue.
+
+## Fork architecture and compatibility
 
 Extracted from [scccy/orca#12](https://github.com/scccy/orca/pull/12), originally under
 `src/packages/orca-memory-hindsight`. The source package in `125b6401da2` is unchanged through
@@ -60,8 +101,7 @@ aligned with the fork's memory SPI when updating either side.
    plus `wip` and `observation_scopes: [[batchTag]]`, and are promoted into the project scope on
    acceptance. Reads combine the shared baseline with the current worktree's own batch
    (so a worktree reads its own development memories and the baseline, never another
-   worktree's batch or another `wip` document). The official coding bank template is synced
-   additively on bank setup.
+   worktree's batch or another `wip` document).
 2. **L3 — project shared knowledge (read-only, native link)**: `Knowledge Bank: kb::proj::<projectKey>`
    Linked natively via `PATCH /v1/default/banks/{bank_id}/config` → `knowledge_banks`, so reflect sees
    authoritative project docs without write contamination.
@@ -123,7 +163,7 @@ The verification script type-checks the project, builds the ESM library with dec
 runs the plugin tests. The optional Node library exports `HindsightMemoryProvider` from
 `orca-memory-hindsight`, the worker from `orca-memory-hindsight/worker` and the host contract
 schemas from `orca-memory-hindsight/contracts`. Only the schema library uses Zod at runtime.
-The Orca worker imports these contracts as types.
+The fork worker imports types and dependency-free scope constants from the contracts.
 
 The test suite is self-contained: it starts `MockHindsightServer` on a loopback port and drives the
 provider through the in-memory host harness. It performs **no** write against a real Hindsight

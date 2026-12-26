@@ -122,26 +122,18 @@ export function resolveInjectMode(
   configRaw: unknown,
   defaultMode: HindsightInjectMode | undefined
 ): HindsightInjectMode {
-  const configMode = parseInjectMode(configRaw) ?? defaultMode
   const requestedMode = parseInjectMode(requestedRaw)
-  if (requestedMode === 'manual') {
-    return 'manual'
+  if (requestedMode && requestedMode !== 'auto') {
+    return requestedMode
   }
-  if (configMode && (!requestedMode || requestedMode === 'auto')) {
-    return configMode
-  }
-  return requestedMode ?? configMode ?? 'auto'
+  return parseInjectMode(configRaw) ?? defaultMode ?? 'recall'
 }
 
 export function buildAfterTurnRetain(
   input: MemoryAfterTurnInput,
   content: string,
-  extractionRaw: unknown,
-  ownershipOptions: { providerId?: string; bankId?: string } = {}
+  ownershipOptions: { providerId?: string; bankId?: string; syncTemplate?: boolean } = {}
 ): HindsightRetainRequest {
-  // extractionMode now drives the bank-level retain_extraction_mode sync; the
-  // per-item strategy must be a bank retain_strategy name, not an extraction mode.
-  void extractionRaw
   const chat = resolveChatIsolation(input.ctx)
   if (chat.kind !== 'baseline') {
     const tag = chat.kind === 'fail-closed' ? CHAT_ISOLATION_DENIED_TAG : chat.isolationTag
@@ -155,7 +147,6 @@ export function buildAfterTurnRetain(
           document_id: `${tag}::turn::${input.ctx.sessionId}::${input.turnId}`,
           tags: [tag],
           observation_scopes: [[tag]],
-          strategy: 'conversation',
           metadata: {
             source: 'orca',
             botId: input.ctx.botId,
@@ -186,7 +177,7 @@ export function buildAfterTurnRetain(
         document_id: documentId,
         tags,
         observation_scopes: isolationObservationScopes(input.ctx),
-        strategy: 'conversation',
+        ...(ownershipOptions.syncTemplate ? { strategy: 'conversation' } : {}),
         metadata: {
           source: 'orca',
           botId: input.ctx.botId,
@@ -214,7 +205,7 @@ export function buildAfterTurnRetain(
 export function buildWriteRetain(
   bankId: string,
   input: MemoryWriteInput,
-  ownershipOptions: { providerId?: string } = {}
+  ownershipOptions: { providerId?: string; syncTemplate?: boolean } = {}
 ): { documentId: string; uri: string; payload: HindsightRetainRequest } {
   const correctionTopic = parseCorrectionTopic(input.content)
   const topicSlug = correctionTopic ? correctionKey(correctionTopic) : undefined
@@ -260,7 +251,6 @@ export function buildWriteRetain(
             document_id: documentId,
             tags: [tag],
             observation_scopes: [[tag]],
-            strategy: 'document',
             ...(correctionTopic ? { update_mode: 'replace' as const } : {}),
             metadata: {
               ...safeMetadata,
@@ -306,7 +296,7 @@ export function buildWriteRetain(
           document_id: documentId,
           tags,
           observation_scopes: isolationObservationScopes(input.ctx),
-          strategy: 'document',
+          ...(ownershipOptions.syncTemplate ? { strategy: 'document' } : {}),
           ...(correctionTopic ? { update_mode: 'replace' as const } : {}),
           metadata: {
             source: 'orca',

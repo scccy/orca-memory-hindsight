@@ -11,12 +11,8 @@ import type {
   RelayAuthOptions
 } from './experience-mcp-server.js'
 import { HindsightMemoryProvider } from './hindsight-provider.js'
-import type {
-  ExtractionMode,
-  HindsightAdminConfig,
-  HindsightBotConfig,
-  HindsightInjectMode
-} from './memory-provider-spi.js'
+import { nonEmptyString, parseExtractionMode, parseInjectMode } from './provider-config-auth.js'
+import type { HindsightAdminConfig, HindsightBotConfig } from './memory-provider-spi.js'
 
 const RELAY_SECRET_KEY = 'relaySigningSecret'
 
@@ -28,20 +24,6 @@ export type CreateProviderFromHostOptions = {
 
 let activeProvider: HindsightMemoryProvider | null = null
 let registrationDisposable: { dispose(): void } | null = null
-
-function parseExtractionMode(raw: unknown): ExtractionMode {
-  return raw === 'verbose' || raw === 'verbatim' || raw === 'chunks' ? raw : 'concise'
-}
-
-function parseAutoInjectMode(raw: unknown): HindsightInjectMode {
-  return raw === 'pages' || raw === 'recall' || raw === 'off' || raw === 'manual' || raw === 'deep'
-    ? raw
-    : 'auto'
-}
-
-function nonEmptyString(raw: unknown): string | undefined {
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
-}
 
 function parseBoolean(raw: unknown): boolean | undefined {
   if (typeof raw === 'boolean') {
@@ -112,7 +94,7 @@ async function loadAdminConfig(
       typeof timeoutRaw === 'string' || typeof timeoutRaw === 'number'
         ? String(timeoutRaw)
         : '5000',
-    extractionMode: parseExtractionMode(modeRaw)
+    extractionMode: parseExtractionMode(modeRaw) ?? 'concise'
   }
 }
 
@@ -126,7 +108,7 @@ async function loadBotConfig(
   return {
     ...(memoryBankId ? { memoryBankId } : {}),
     ...(botKey ? { botKey } : {}),
-    autoInjectMode: parseAutoInjectMode(modeRaw)
+    autoInjectMode: parseInjectMode(modeRaw) ?? 'recall'
   }
 }
 

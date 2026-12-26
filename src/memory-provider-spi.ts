@@ -58,6 +58,7 @@ export type HindsightBotConfig = {
   memoryBankId?: string
   botKey?: string
   autoInjectMode?: HindsightInjectMode
+  syncCodingTemplate?: boolean
 }
 
 export type BeforeTurnStrategy = 'reflect' | 'pages' | 'recall'

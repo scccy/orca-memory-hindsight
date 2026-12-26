@@ -1,7 +1,9 @@
 import * as z from 'zod'
 import { lazyZodSchema } from '../schema/lazy-zod-schema.js'
+import { MEMORY_CHAT_VISIBILITIES, MEMORY_SCOPE_PERMISSIONS } from './memory-scope-values.js'
 
-export const MEMORY_SCOPE_PERMISSIONS = ['rw', 'ro', 'none'] as const
+export { MEMORY_CHAT_VISIBILITIES, MEMORY_SCOPE_PERMISSIONS }
+
 export type MemoryScopePermission = (typeof MEMORY_SCOPE_PERMISSIONS)[number]
 
 export const MEMORY_SCOPE_BINDING_PERMISSIONS = ['rw', 'ro', 'local', 'none'] as const
@@ -19,12 +21,6 @@ export type MemorySessionRole = (typeof MEMORY_SESSION_ROLES)[number]
 export const MEMORY_AUTO_INJECT_MODES = ['auto', 'manual', 'deep'] as const
 export type MemoryAutoInjectMode = (typeof MEMORY_AUTO_INJECT_MODES)[number]
 
-export const MEMORY_CHAT_VISIBILITIES = [
-  'private-home',
-  'shared-channel',
-  'non-owner',
-  'unknown'
-] as const
 export const MemoryChatVisibilitySchema = lazyZodSchema(() =>
   z.enum(MEMORY_CHAT_VISIBILITIES)
 )
